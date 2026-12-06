@@ -462,6 +462,30 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     });
     assert.equal(binPin.status, "ok");
 
+    const closeOtherRes = await router.handleMessage({
+      id: "pc12",
+      type: "command",
+      text: "fechar tudo",
+      speakerVerified: true,
+    });
+    assert.equal(closeOtherRes.status, "ok");
+
+    const wsSummaryRes = await router.handleMessage({
+      id: "ws1",
+      type: "command",
+      text: "o que eu estava mexendo",
+      speakerVerified: true,
+    });
+    assert.equal(wsSummaryRes.status, "ok");
+
+    const wsRestoreRes = await router.handleMessage({
+      id: "ws2",
+      type: "command",
+      text: "abrir abas anteriores",
+      speakerVerified: true,
+    });
+    assert.equal(wsRestoreRes.status, "ok");
+
     const powerReq = await router.handleMessage({
       id: "4",
       type: "command",

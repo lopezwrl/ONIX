@@ -479,9 +479,15 @@ class VoicePipeline:
 
     def _run(self) -> None:
         last_notif_poll = 0.0
+        last_health_recover = 0.0
         while not self._stop_event.is_set():
             try:
                 now = time.monotonic()
+                if now - last_health_recover >= 3.0:
+                    last_health_recover = now
+                    self.mic.ensure_alive()
+                    if not self.brain.is_connected:
+                        self.brain.connect(timeout=1.5)
                 if now - last_notif_poll >= 1.5 and self.brain.is_connected:
                     last_notif_poll = now
                     resp = self.brain.request({"type": "poll_notifications"}, timeout=1.5)

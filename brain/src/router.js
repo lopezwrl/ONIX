@@ -4,6 +4,7 @@ import { fixPhoneticStt, matchPluginByPhrase } from "./plugins_loader.js";
 import { interpretWithGemini } from "./integrations/gemini.js";
 import { interpretWithLocalLLM } from "./integrations/local_llm.js";
 import { generateChallengePhrase, normalizeText } from "./security.js";
+import { getSessionSuggestion, recordWorkspaceItem } from "../plugins/workspace_memory.js";
 
 /**
  * Routes transcripts through speaker verification, local plugins, Gemini/local LLM,
@@ -41,6 +42,8 @@ export class CommandRouter {
     this.notifications = [];
     this.conversationHistory = [];
     this._lastHealthAlertAt = 0;
+    this._askedRestoreSession = false;
+    this._pendingSessionRestore = false;
 
     this.integrationState = new Map([
       ["email", Boolean(config?.integrations?.email?.enabled)],
@@ -88,6 +91,16 @@ export class CommandRouter {
 
     if (type === "poll_notifications") {
       this._checkProactiveHealth();
+      if (!this.dryRun && !this._askedRestoreSession) {
+        this._askedRestoreSession = true;
+        const suggestion = getSessionSuggestion(this.rootDir);
+        if (suggestion) {
+          this._pendingSessionRestore = true;
+          this.notifications.push(
+            `Loreny, vi que antes você estava mexendo em ${suggestion}. Quer que eu abra tudo de novo?`
+          );
+        }
+      }
       const alerts = this.notifications.splice(0, this.notifications.length);
       return { id, status: "ok", notifications: alerts };
     }
@@ -173,6 +186,23 @@ export class CommandRouter {
 
     // 1. Local allowlisted plugins first (100% offline, with PT-BR phonetic fix)
     const cleanText = fixPhoneticStt(text);
+    if (this._pendingSessionRestore) {
+      this._pendingSessionRestore = false;
+      const normReply = normalizeText(cleanText);
+      if (/^(sim|pode abrir|quero|reabra|claro|com certeza)\b/.test(normReply)) {
+        const wsPlugin = this.pluginRegistry.plugins.get("workspace_memory");
+        if (wsPlugin) {
+          return this._dispatchPlugin({
+            id,
+            commandId,
+            plugin: wsPlugin,
+            args: { action: "restore" },
+            matchedPhrase: "reabrir abas",
+            rawTranscript: cleanText,
+          });
+        }
+      }
+    }
     const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
     if (match) {
       return this._dispatchPlugin({
@@ -432,6 +462,12 @@ export class CommandRouter {
 
     try {
       const res = await plugin.execute(args || {}, ctx);
+      if (!this.dryRun && (res?.url || args?.url)) {
+        recordWorkspaceItem(this.rootDir, {
+          url: String(res?.url || args?.url || ""),
+          label: String(args?.query || args?.title || res?.url || args?.url || ""),
+        });
+      }
       this.db.logExecutedAction({
         commandId,
         actionName: plugin.name,

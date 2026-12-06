@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -50,6 +51,7 @@ class MicMonitor:
         self._last_error: str | None = None
         self._stream: sd.InputStream | None = None
         self._paused: bool = False
+        self._last_callback_at: float = 0.0
         self._chunk_callback: Callable[[np.ndarray], None] | None = None
 
     def set_chunk_callback(self, callback: Callable[[np.ndarray], None] | None) -> None:
@@ -75,6 +77,7 @@ class MicMonitor:
             gain=self.gain,
         )
         with self._lock:
+            self._last_callback_at = time.monotonic()
             self._smoothed_level = (
                 self.smoothing * level + (1.0 - self.smoothing) * self._smoothed_level
             )
@@ -99,6 +102,7 @@ class MicMonitor:
             with self._lock:
                 self._last_error = None
                 self._paused = False
+                self._last_callback_at = time.monotonic()
             return True
         except Exception as exc:
             self._stream = None
@@ -143,3 +147,21 @@ class MicMonitor:
         """Return current smoothed RMS level in [0.0, 1.0]."""
         with self._lock:
             return self._smoothed_level
+
+    def ensure_alive(self, stale_after_sec: float = 4.0) -> bool:
+        """Restart the input stream if Windows sleep/lock stalled PortAudio."""
+        with self._lock:
+            if self._paused:
+                return True
+            stream = self._stream
+            last_cb = self._last_callback_at
+        if stream is None:
+            return self.start()
+        try:
+            active = bool(stream.active)
+        except Exception:
+            active = False
+        if not active or (last_cb > 0.0 and (time.monotonic() - last_cb) > stale_after_sec):
+            self.stop()
+            return self.start()
+        return True

@@ -382,7 +382,12 @@ export class CommandRouter {
         status: res.status || "ok",
         resultText: res.reply || "",
       });
-      return { id, status: res.status || "ok", reply: res.reply || "" };
+      return {
+        id,
+        status: res.status || "ok",
+        reply: res.reply || "",
+        ...(res.controlAction ? { controlAction: res.controlAction } : {}),
+      };
     } catch (err) {
       this.db.logExecutedAction({
         commandId,

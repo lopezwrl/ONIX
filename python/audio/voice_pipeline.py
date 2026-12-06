@@ -63,6 +63,7 @@ class VoicePipeline:
         on_speaking_level: Callable[[float], None],
         on_emergency_pause: Callable[[], None],
         request_pin: Callable[[str, str | None], tuple[bool, str, str]],
+        on_quit_app: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.mic_monitor = mic_monitor
@@ -75,6 +76,7 @@ class VoicePipeline:
         self.on_speaking_level = on_speaking_level
         self.on_emergency_pause = on_emergency_pause
         self.request_pin = request_pin
+        self.on_quit_app = on_quit_app
 
         stt_cfg = config.get("stt", {})
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 7.0))
@@ -302,6 +304,8 @@ class VoicePipeline:
             self._speak(reply or "Ação não autorizada.", final_state=OrbState.ERROR)
             return
         self._speak(reply, final_state=OrbState.SLEEPING)
+        if resp.get("controlAction") == "quit_app" and self.on_quit_app is not None:
+            self.on_quit_app()
 
     def _activate_listening(self, include_preroll: bool) -> None:
         self.on_state(OrbState.LISTENING)

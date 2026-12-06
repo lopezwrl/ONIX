@@ -1,7 +1,8 @@
-param(
+﻿param(
     [switch]$Install,
     [switch]$Uninstall,
-    [switch]$Status
+    [switch]$Status,
+    [switch]$StartNow
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +23,16 @@ if ($Install) {
     $Cmd = "`"$PythonW`" `"$MainPy`""
     Set-ItemProperty -Path $RegPath -Name $ValueName -Value $Cmd
     Write-Output "Autostart instalado: $Cmd"
+    if ($StartNow) {
+        Start-Process -FilePath $PythonW -ArgumentList "`"$MainPy`"" -WorkingDirectory $RepoRoot
+        Write-Output "Ônix iniciado em segundo plano."
+    }
+    exit 0
+}
+
+if ($StartNow) {
+    Start-Process -FilePath $PythonW -ArgumentList "`"$MainPy`"" -WorkingDirectory $RepoRoot
+    Write-Output "Ônix iniciado em segundo plano."
     exit 0
 }
 

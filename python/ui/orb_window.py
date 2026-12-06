@@ -90,6 +90,7 @@ class FloatingOrbWindow(QWidget):
     pause_requested = pyqtSignal()
     manual_trigger_requested = pyqtSignal()
     voice_lock_toggled = pyqtSignal(bool)
+    quit_requested = pyqtSignal()
 
     def __init__(
         self,

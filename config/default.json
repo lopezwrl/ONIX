@@ -1,4 +1,10 @@
 {
+  "profile": {
+    "assistant_name": "Ônix",
+    "owner_name": "Loreny",
+    "github_user": "lopezwrl",
+    "github_repo": "https://github.com/lopezwrl/ONIX"
+  },
   "ui": {
     "size_px": 56,
     "margin_px": 24,

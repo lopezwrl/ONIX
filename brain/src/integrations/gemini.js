@@ -100,9 +100,12 @@ export async function interpretWithGemini({
     parametersSchema: p.parametersSchema || { type: "object", properties: {} },
   }));
 
-  const assistantName = config?.stt?.assistant_name || "Ônix";
+  const profile = config?.profile || {};
+  const assistantName = profile.assistant_name || config?.stt?.assistant_name || "Ônix";
+  const ownerName = profile.owner_name || "Loreny";
+  const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
   const systemPrompt = [
-    `Você é ${assistantName}, o cérebro de um assistente de voz pessoal em português do Brasil.`,
+    `Você é ${assistantName}, o assistente pessoal de ${ownerName} (GitHub: ${ghRepo}).`,
     "Responda EXCLUSIVAMENTE com um JSON válido no formato:",
     '{"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta curta e natural em português>"}',
     'Para perguntas gerais ou conversa, use pluginName="answer" com args={"text":"..."}.',

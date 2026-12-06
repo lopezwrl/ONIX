@@ -181,13 +181,13 @@ def _start_brain_process(
 def _setup_logging() -> None:
     log_path = ROOT_DIR / "data" / "assistant.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    handlers: list[logging.Handler] = [logging.FileHandler(log_path, encoding="utf-8")]
+    if sys.stdout is not None:
+        handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[
-            logging.FileHandler(log_path, encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
+        handlers=handlers,
     )
 
 
@@ -330,7 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             on_speaking_level=lambda lvl: orb.speaking_level_requested.emit(lvl),
             on_emergency_pause=lambda: orb.pause_requested.emit(),
             request_pin=pin_bridge.request_pin,
+            on_quit_app=lambda: orb.quit_requested.emit(),
         )
+        orb.quit_requested.connect(quit_app)
         orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
         orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
         pipeline.start()

@@ -107,13 +107,13 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     const idRes = await router.handleMessage({
       id: "1a",
       type: "command",
-      text: "ônix qual seu nome",
+      text: "ônix qual nosso github",
       confidence: 0.9,
       speakerVerified: true,
       speakerScore: 0.82,
     });
     assert.equal(idRes.status, "ok");
-    assert.match(idRes.reply, /Ônix/);
+    assert.match(idRes.reply, /lopezwrl/);
 
     const calcRes = await router.handleMessage({
       id: "1c",
@@ -136,6 +136,28 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     });
     assert.equal(browserRes.status, "ok");
     assert.match(browserRes.reply, /github/);
+
+    const summaryRes = await router.handleMessage({
+      id: "1e",
+      type: "command",
+      text: "últimas atualizações de tudo que a gente fez",
+      confidence: 0.9,
+      speakerVerified: true,
+      speakerScore: 0.82,
+    });
+    assert.equal(summaryRes.status, "ok");
+    assert.match(summaryRes.reply, /Nas últimas atualizações/);
+
+    const byeRes = await router.handleMessage({
+      id: "1f",
+      type: "command",
+      text: "ônix por hoje é só",
+      confidence: 0.9,
+      speakerVerified: true,
+      speakerScore: 0.82,
+    });
+    assert.equal(byeRes.status, "ok");
+    assert.equal(byeRes.controlAction, "quit_app");
 
     const emailRes = await router.handleMessage({
       id: "1b",

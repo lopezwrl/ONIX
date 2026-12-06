@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPoint, Qt, QTimer, QUrl
+from PyQt6.QtCore import QPoint, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -22,6 +22,8 @@ from PyQt6.QtWidgets import QMenu, QMessageBox, QWidget
 
 from python.audio.mic_monitor import MicMonitor
 from python.config import DEFAULT_CONFIG_PATH
+from python.ui.history_dialog import HistoryDialog
+from python.ui.pin_dialog import PinVerificationDialog
 from python.ui.states import STATE_VISUALS, OrbState
 
 
@@ -64,16 +66,26 @@ def _lerp_rgb(
 class FloatingOrbWindow(QWidget):
     """Frameless, always-on-top, transparent floating orb."""
 
+    state_requested = pyqtSignal(object)
+    speaking_level_requested = pyqtSignal(float)
+    pause_requested = pyqtSignal()
+
     def __init__(
         self,
         config: dict[str, Any],
         mic_monitor: MicMonitor | None = None,
+        brain_client: Any = None,
         on_quit: Any = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.mic_monitor = mic_monitor
+        self.brain_client = brain_client
         self._on_quit = on_quit
+
+        self.state_requested.connect(self.set_state)
+        self.speaking_level_requested.connect(self.set_speaking_level)
+        self.pause_requested.connect(self._pause_from_signal)
 
         ui_cfg = config.get("ui", {})
         self.orb_size: int = int(ui_cfg.get("size_px", 72))
@@ -169,6 +181,17 @@ class FloatingOrbWindow(QWidget):
         else:
             self.set_state(OrbState.SLEEPING)
         self._update_tooltip()
+
+    def _pause_from_signal(self) -> None:
+        if not self._is_paused:
+            self.toggle_pause()
+
+    def prompt_pin_sync(self, action_summary: str, challenge_phrase: str | None = None) -> tuple[bool, str, str]:
+        """Thread-safe synchronous PIN modal prompt (must be called via QMetaObject or signal)."""
+        dlg = PinVerificationDialog(action_summary, challenge_phrase=challenge_phrase, parent=self)
+        ok = dlg.exec() == PinVerificationDialog.DialogCode.Accepted
+        pin, ch = dlg.get_values()
+        return ok, pin, ch
 
     def _on_tick(self) -> None:
         if not self.isVisible():
@@ -285,7 +308,12 @@ class FloatingOrbWindow(QWidget):
         pause_action.triggered.connect(self.toggle_pause)
 
         history_action = menu.addAction("Ver histórico")
-        history_action.triggered.connect(self._show_history_placeholder)
+        history_action.triggered.connect(self._show_history)
+
+        integ_menu = menu.addMenu("Integrações")
+        for key, label in (("email", "E-mail (OAuth)"), ("tiktok", "TikTok (API Oficial)"), ("gemini", "Gemini API")):
+            act = integ_menu.addAction(f"Alternar {label}")
+            act.triggered.connect(lambda _c=False, k=key: self._toggle_integration(k))
 
         config_action = menu.addAction("Configurações")
         config_action.triggered.connect(self._open_config)
@@ -301,12 +329,23 @@ class FloatingOrbWindow(QWidget):
 
         menu.exec(global_pos)
 
-    def _show_history_placeholder(self) -> None:
-        QMessageBox.information(
-            self,
-            "Histórico",
-            "O histórico criptografado será ativado na Fase 4.",
-        )
+    def _show_history(self) -> None:
+        if self.brain_client is None:
+            QMessageBox.information(self, "Histórico", "Cérebro Node não conectado.")
+            return
+        resp = self.brain_client.request({"type": "history_list", "limit": 50})
+        if resp.get("status") != "ok":
+            QMessageBox.warning(self, "Histórico", str(resp.get("reply", "Erro ao carregar histórico.")))
+            return
+        dlg = HistoryDialog(resp.get("entries", []), parent=self)
+        dlg.exec()
+
+    def _toggle_integration(self, name: str) -> None:
+        if self.brain_client is None:
+            QMessageBox.information(self, "Integrações", "Cérebro Node não conectado.")
+            return
+        resp = self.brain_client.request({"type": "toggle_integration", "name": name})
+        QMessageBox.information(self, "Integrações", str(resp.get("reply", "Atualizado.")))
 
     def _open_config(self) -> None:
         cfg_path = Path(DEFAULT_CONFIG_PATH)

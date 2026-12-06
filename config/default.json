@@ -15,12 +15,84 @@
     "noise_floor": 0.005,
     "device": null
   },
+  "stt": {
+    "wake_word": "computador",
+    "emergency_phrase": "silêncio total",
+    "vosk_model_path": "models/vosk-model-small-pt-0.3",
+    "listen_timeout_sec": 7.0,
+    "silence_end_sec": 1.2,
+    "openwakeword_model_path": ""
+  },
+  "tts": {
+    "piper_model_path": "models/piper/pt_BR-faber-medium.onnx",
+    "piper_config_path": "models/piper/pt_BR-faber-medium.onnx.json",
+    "speaker_id": 0,
+    "length_scale": 1.0
+  },
+  "voiceprint": {
+    "onnx_model_path": "models/voiceprint/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+    "store_path": "data/voiceprint.enc",
+    "similarity_threshold": 0.65,
+    "enroll_phrases": [
+      "computador abrir sistema pessoal",
+      "computador verificar minha voz agora",
+      "computador confirmar identidade do usuário"
+    ],
+    "enforce_verification": true
+  },
   "privacy": {
     "record_raw_audio": false,
+    "raw_audio_dir": "data/recordings",
     "history_retention_days": 30
+  },
+  "security": {
+    "max_auth_failures": 5,
+    "lockout_seconds": 60,
+    "challenge_phrase_for_high_risk": false,
+    "allowlisted_apps": {
+      "bloco de notas": "notepad.exe",
+      "notepad": "notepad.exe",
+      "calculadora": "calc.exe",
+      "explorador": "explorer.exe",
+      "terminal": "cmd.exe",
+      "powershell": "powershell.exe"
+    },
+    "allowlisted_folders": [],
+    "allowlisted_project_dirs": []
+  },
+  "database": {
+    "path": "data/assistant.db"
+  },
+  "egress": {
+    "log_path": "data/egress_log.jsonl"
   },
   "bridge": {
     "host": "127.0.0.1",
     "port": 8765
+  },
+  "integrations": {
+    "gemini": {
+      "enabled": true,
+      "model": "gemini-2.5-flash"
+    },
+    "gemini_cli": {
+      "enabled": true,
+      "binary": "gemini"
+    },
+    "email": {
+      "enabled": false,
+      "provider": "gmail",
+      "allow_send": false
+    },
+    "tiktok": {
+      "enabled": false
+    },
+    "local_llm": {
+      "enabled": false,
+      "binary_path": "models/llm/llama-cli.exe",
+      "model_path": "models/llm/tiny-1b-q4.gguf",
+      "max_total_ram_mb": 750,
+      "timeout_sec": 25
+    }
   }
 }

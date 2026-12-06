@@ -1,4 +1,10 @@
 PyQt6>=6.7,<7.0
 sounddevice>=0.4.6,<1.0
 numpy>=1.26,<3.0
+vosk>=0.3.45,<1.0
+sherpa-onnx>=2.0.0,<3.0
+piper-tts>=1.4.0,<2.0
+keyring>=25.0,<27.0
+cryptography>=44.0,<52.0
+websockets>=14.0,<18.0
 pytest>=8.0,<9.0

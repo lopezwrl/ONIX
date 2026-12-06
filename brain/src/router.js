@@ -1,0 +1,398 @@
+import crypto from "node:crypto";
+import { matchPluginByPhrase } from "./plugins_loader.js";
+import { interpretWithGemini } from "./integrations/gemini.js";
+import { interpretWithLocalLLM } from "./integrations/local_llm.js";
+import { generateChallengePhrase, normalizeText } from "./security.js";
+
+/**
+ * Routes transcripts through speaker verification, local plugins, Gemini/local LLM,
+ * risk-tiered confirmations, and encrypted audit logging.
+ */
+export class CommandRouter {
+  constructor({
+    config,
+    rootDir,
+    db,
+    security,
+    pluginRegistry,
+    egressLogger,
+    fetchFn = fetch,
+    dryRun = false,
+  }) {
+    this.config = config;
+    this.rootDir = rootDir;
+    this.db = db;
+    this.security = security;
+    this.pluginRegistry = pluginRegistry;
+    this.egressLogger = egressLogger;
+    this.fetchFn = fetchFn;
+    this.dryRun = dryRun;
+    this.pendingRequests = new Map();
+
+    this.integrationState = new Map([
+      ["email", Boolean(config?.integrations?.email?.enabled)],
+      ["tiktok", Boolean(config?.integrations?.tiktok?.enabled)],
+      ["gemini", config?.integrations?.gemini?.enabled !== false],
+    ]);
+
+    for (const [name, enabled] of this.integrationState.entries()) {
+      const existing = this.db.getIntegrationState(name);
+      if (existing) {
+        this.integrationState.set(name, Boolean(existing.enabled));
+      } else {
+        this.db.setIntegrationState(name, { enabled, connected: false });
+      }
+    }
+  }
+
+  isIntegrationEnabled(name) {
+    return Boolean(this.integrationState.get(name));
+  }
+
+  setIntegrationEnabled(name, enabled) {
+    this.integrationState.set(name, Boolean(enabled));
+    const existing = this.db.getIntegrationState(name);
+    this.db.setIntegrationState(name, {
+      enabled: Boolean(enabled),
+      connected: Boolean(existing?.connected),
+    });
+  }
+
+  async handleMessage(msg) {
+    const id = msg?.id;
+    const type = msg?.type;
+
+    if (type === "history_list") {
+      const entries = this.db.getRecentHistory(Math.min(200, Number(msg.limit || 50)));
+      return { id, status: "ok", entries };
+    }
+
+    if (type === "toggle_integration") {
+      const name = String(msg.name || "");
+      if (!this.integrationState.has(name)) {
+        return { id, status: "error", reply: `Integração desconhecida: ${name}` };
+      }
+      const next = !this.isIntegrationEnabled(name);
+      this.setIntegrationEnabled(name, next);
+      return {
+        id,
+        status: "ok",
+        enabled: next,
+        reply: `Integração ${name} ${next ? "ativada" : "desligada"}.`,
+      };
+    }
+
+    if (type === "confirm") {
+      return this._handleConfirm({ id, requestId: msg.requestId, confirmed: Boolean(msg.confirmed) });
+    }
+
+    if (type === "pin_verify") {
+      return this._handlePinVerify({
+        id,
+        requestId: msg.requestId,
+        confirmed: Boolean(msg.confirmed),
+        pinOk: Boolean(msg.pinOk),
+        challengeAnswer: String(msg.challengeAnswer || ""),
+      });
+    }
+
+    if (type === "command") {
+      return this._handleCommand(msg);
+    }
+
+    return { id, status: "error", reply: `Tipo de mensagem desconhecido: ${type}` };
+  }
+
+  async _handleCommand(msg) {
+    const id = msg.id;
+    const text = String(msg.text || "").trim();
+    const confidence = Number(msg.confidence || 0);
+    const speakerVerified = Boolean(msg.speakerVerified);
+    const speakerScore = Number(msg.speakerScore || 0);
+
+    const lock = this.security.isLockedOut();
+    if (lock.locked) {
+      return {
+        id,
+        status: "denied",
+        reply: `Bloqueio temporário ativo. Tente novamente em ${lock.remainingSeconds} segundos.`,
+      };
+    }
+
+    const commandId = this.db.logHeardCommand({
+      transcript: text,
+      confidence,
+      speakerVerified,
+      speakerScore,
+    });
+
+    if (!speakerVerified) {
+      const lockedNow = this.security.recordFailure();
+      this.db.logExecutedAction({
+        commandId,
+        actionName: "voice_gate",
+        riskLevel: "low",
+        status: "denied",
+        resultText: "Voz não reconhecida",
+      });
+      return {
+        id,
+        status: "denied",
+        reply: lockedNow
+          ? "Muitas tentativas de voz não reconhecida. Sistema bloqueado temporariamente."
+          : "Voz não reconhecida. Comando ignorado.",
+      };
+    }
+
+    this.security.recordSuccess();
+
+    // 1. Local allowlisted plugins first (100% offline)
+    const match = matchPluginByPhrase(text, this.pluginRegistry);
+    if (match) {
+      return this._dispatchPlugin({
+        id,
+        commandId,
+        plugin: match.plugin,
+        args: {},
+        matchedPhrase: match.matchedPhrase,
+        rawTranscript: text,
+      });
+    }
+
+    // 2. Free-form online Gemini API (if enabled)
+    if (this.isIntegrationEnabled("gemini")) {
+      const gem = await interpretWithGemini({
+        transcript: text,
+        config: { ...this.config, integrations: { ...this.config.integrations, gemini: { ...this.config?.integrations?.gemini, enabled: true } } },
+        pluginRegistry: this.pluginRegistry,
+        egressLogger: this.egressLogger,
+        privacyAuthorized: false,
+        fetchFn: this.fetchFn,
+      });
+      if (gem.status === "ok") {
+        return this._dispatchPlugin({
+          id,
+          commandId,
+          plugin: gem.plugin,
+          args: gem.action.args,
+          matchedPhrase: "",
+          rawTranscript: text,
+          suggestedReply: gem.action.reply,
+        });
+      }
+      if (gem.status === "offline") {
+        // Optional offline fallback: local tiny LLM if enabled
+        const local = await interpretWithLocalLLM({
+          transcript: text,
+          config: this.config,
+          rootDir: this.rootDir,
+          pluginRegistry: this.pluginRegistry,
+        });
+        if (local.status === "ok") {
+          return this._dispatchPlugin({
+            id,
+            commandId,
+            plugin: local.plugin,
+            args: local.action.args,
+            matchedPhrase: "",
+            rawTranscript: text,
+            suggestedReply: local.action.reply,
+          });
+        }
+        return { id, status: "offline", reply: gem.reply };
+      }
+      return { id, status: gem.status === "denied" ? "denied" : "error", reply: gem.reply };
+    }
+
+    // 3. Offline local tiny LLM if Gemini disabled and local_llm enabled
+    const local = await interpretWithLocalLLM({
+      transcript: text,
+      config: this.config,
+      rootDir: this.rootDir,
+      pluginRegistry: this.pluginRegistry,
+    });
+    if (local.status === "ok") {
+      return this._dispatchPlugin({
+        id,
+        commandId,
+        plugin: local.plugin,
+        args: local.action.args,
+        matchedPhrase: "",
+        rawTranscript: text,
+        suggestedReply: local.action.reply,
+      });
+    }
+
+    return {
+      id,
+      status: "error",
+      reply: "Não reconheci esse comando localmente.",
+    };
+  }
+
+  async _dispatchPlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript }) {
+    if (plugin.risk === "low") {
+      return this._executePlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript });
+    }
+
+    const requestId = crypto.randomBytes(12).toString("hex");
+    this.pendingRequests.set(requestId, {
+      commandId,
+      plugin,
+      args,
+      matchedPhrase,
+      rawTranscript,
+      stage: "spoken_confirm",
+      challengePhrase: null,
+      createdAt: Date.now(),
+    });
+
+    return {
+      id,
+      status: "needs_confirmation",
+      requestId,
+      risk: plugin.risk,
+      reply: `Confirma executar ${plugin.description}? Diga sim ou não.`,
+    };
+  }
+
+  async _handleConfirm({ id, requestId, confirmed }) {
+    const pending = this.pendingRequests.get(requestId);
+    if (!pending) {
+      return { id, status: "error", reply: "Solicitação expirada ou inexistente." };
+    }
+
+    this.db.logConfirmation({
+      commandId: pending.commandId,
+      actionName: pending.plugin.name,
+      confirmationType: "spoken",
+      confirmed,
+    });
+
+    if (!confirmed) {
+      this.pendingRequests.delete(requestId);
+      this.db.logExecutedAction({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        riskLevel: pending.plugin.risk,
+        args: pending.args,
+        status: "cancelled",
+        resultText: "Cancelado pelo usuário",
+      });
+      return { id, status: "ok", reply: "Ação cancelada." };
+    }
+
+    if (pending.plugin.risk === "medium") {
+      this.pendingRequests.delete(requestId);
+      return this._executePlugin({ id, ...pending });
+    }
+
+    // High risk: require PIN (+ optional random anti-replay challenge phrase)
+    const useChallenge = Boolean(this.config?.security?.challenge_phrase_for_high_risk);
+    pending.stage = "pin";
+    pending.challengePhrase = useChallenge ? generateChallengePhrase() : null;
+
+    return {
+      id,
+      status: "needs_pin",
+      requestId,
+      actionSummary: pending.plugin.description,
+      challengePhrase: pending.challengePhrase,
+      reply: "Ação de risco alto. Informe seu PIN na janela de confirmação.",
+    };
+  }
+
+  async _handlePinVerify({ id, requestId, confirmed, pinOk, challengeAnswer }) {
+    const pending = this.pendingRequests.get(requestId);
+    if (!pending) {
+      return { id, status: "error", reply: "Solicitação de PIN expirada." };
+    }
+
+    if (!confirmed) {
+      this.pendingRequests.delete(requestId);
+      this.db.logConfirmation({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        confirmationType: "pin",
+        confirmed: false,
+      });
+      return { id, status: "ok", reply: "Confirmação de PIN cancelada." };
+    }
+
+    const challengeOk =
+      !pending.challengePhrase ||
+      normalizeText(challengeAnswer) === normalizeText(pending.challengePhrase);
+
+    const passed = pinOk && challengeOk;
+    this.db.logConfirmation({
+      commandId: pending.commandId,
+      actionName: pending.plugin.name,
+      confirmationType: pending.challengePhrase ? "pin+challenge" : "pin",
+      confirmed: passed,
+    });
+
+    this.pendingRequests.delete(requestId);
+
+    if (!passed) {
+      const lockedNow = this.security.recordFailure();
+      this.db.logExecutedAction({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        riskLevel: pending.plugin.risk,
+        args: pending.args,
+        status: "denied",
+        resultText: pinOk ? "Frase-desafio incorreta" : "PIN incorreto",
+      });
+      return {
+        id,
+        status: "denied",
+        reply: lockedNow
+          ? "Muitas falhas de PIN. Sistema bloqueado temporariamente."
+          : "PIN ou frase-desafio incorreto. Ação bloqueada.",
+      };
+    }
+
+    this.security.recordSuccess();
+    return this._executePlugin({ id, ...pending });
+  }
+
+  async _executePlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript }) {
+    const ctx = {
+      config: this.config,
+      rootDir: this.rootDir,
+      db: this.db,
+      security: this.security,
+      egressLogger: this.egressLogger,
+      fetchFn: this.fetchFn,
+      dryRun: this.dryRun,
+      transcript: normalizeText(rawTranscript),
+      rawTranscript,
+      matchedPhrase,
+      isIntegrationEnabled: (name) => this.isIntegrationEnabled(name),
+      setIntegrationEnabled: (name, enabled) => this.setIntegrationEnabled(name, enabled),
+    };
+
+    try {
+      const res = await plugin.execute(args || {}, ctx);
+      this.db.logExecutedAction({
+        commandId,
+        actionName: plugin.name,
+        riskLevel: plugin.risk,
+        args: args || {},
+        status: res.status || "ok",
+        resultText: res.reply || "",
+      });
+      return { id, status: res.status || "ok", reply: res.reply || "" };
+    } catch (err) {
+      this.db.logExecutedAction({
+        commandId,
+        actionName: plugin.name,
+        riskLevel: plugin.risk,
+        args: args || {},
+        status: "error",
+        resultText: String(err?.message || err),
+      });
+      return { id, status: "error", reply: `Erro ao executar ${plugin.name}: ${err.message}` };
+    }
+  }
+}

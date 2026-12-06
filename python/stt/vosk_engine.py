@@ -1,0 +1,133 @@
+"""Offline wake word detection and Portuguese speech recognition with Vosk."""
+
+from __future__ import annotations
+
+import json
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+def normalize_pt(text: str) -> str:
+    """Lowercase and strip accents for resilient keyword matching."""
+    nfkd = unicodedata.normalize("NFKD", text.lower().strip())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    text: str
+    confidence: float
+    is_final: bool = True
+
+
+def _extract_confidence(vosk_payload: dict[str, Any]) -> float:
+    words = vosk_payload.get("result")
+    if isinstance(words, list) and words:
+        confs = [float(w.get("conf", 0.0)) for w in words if isinstance(w, dict)]
+        if confs:
+            return max(0.0, min(1.0, sum(confs) / len(confs)))
+    return 0.85 if vosk_payload.get("text") else 0.0
+
+
+class VoskEngine:
+    """Single-model Vosk engine supporting low-RAM wake-word spotting and full STT."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        sample_rate: int = 16000,
+        wake_word: str = "computador",
+        emergency_phrase: str = "silêncio total",
+        openwakeword_model_path: str | Path | None = None,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.sample_rate = sample_rate
+        self.wake_word = normalize_pt(wake_word)
+        self.emergency_phrase = normalize_pt(emergency_phrase)
+        self.openwakeword_model_path = Path(openwakeword_model_path) if openwakeword_model_path else None
+
+        self._model: Any = None
+        self._wake_rec: Any = None
+        self._cmd_rec: Any = None
+        self._oww_session: Any = None
+
+    @property
+    def is_ready(self) -> bool:
+        return self._model is not None
+
+    def load(self) -> bool:
+        """Load the offline Vosk model (and optional custom ONNX wake word)."""
+        if not self.model_path.exists():
+            return False
+        from vosk import KaldiRecognizer, Model, SetLogLevel
+
+        SetLogLevel(-1)
+        self._model = Model(str(self.model_path))
+        grammar = json.dumps(
+            [self.wake_word, f"{self.wake_word} {self.emergency_phrase}", self.emergency_phrase, "[unk]"],
+            ensure_ascii=False,
+        )
+        self._wake_rec = KaldiRecognizer(self._model, float(self.sample_rate), grammar)
+        self._cmd_rec = KaldiRecognizer(self._model, float(self.sample_rate))
+        self._cmd_rec.SetWords(True)
+
+        if self.openwakeword_model_path and self.openwakeword_model_path.exists():
+            import onnxruntime as ort
+            self._oww_session = ort.InferenceSession(
+                str(self.openwakeword_model_path),
+                providers=["CPUExecutionProvider"],
+            )
+        return True
+
+    @staticmethod
+    def _to_pcm16_bytes(audio_float32: np.ndarray) -> bytes:
+        clipped = np.clip(audio_float32, -1.0, 1.0)
+        pcm16 = (clipped * 32767.0).astype(np.int16)
+        return pcm16.tobytes()
+
+    def process_wake_chunk(self, audio_float32: np.ndarray) -> str | None:
+        """Feed audio while sleeping. Returns 'emergency', 'wake', or None."""
+        if self._wake_rec is None:
+            return None
+        pcm = self._to_pcm16_bytes(audio_float32)
+        accepted = self._wake_rec.AcceptWaveform(pcm)
+        raw = self._wake_rec.Result() if accepted else self._wake_rec.PartialResult()
+        payload = json.loads(raw)
+        text = normalize_pt(payload.get("text") or payload.get("partial") or "")
+        if not text:
+            return None
+        if self.emergency_phrase in text:
+            self._wake_rec.Reset()
+            return "emergency"
+        if self.wake_word in text:
+            self._wake_rec.Reset()
+            return "wake"
+        return None
+
+    def start_command_capture(self) -> None:
+        if self._cmd_rec is not None:
+            self._cmd_rec.Reset()
+
+    def process_command_chunk(self, audio_float32: np.ndarray) -> TranscriptionResult | None:
+        """Feed audio during active listening. Returns final result if utterance ended."""
+        if self._cmd_rec is None:
+            return None
+        pcm = self._to_pcm16_bytes(audio_float32)
+        if self._cmd_rec.AcceptWaveform(pcm):
+            payload = json.loads(self._cmd_rec.Result())
+            text = str(payload.get("text", "")).strip()
+            if text:
+                return TranscriptionResult(text=text, confidence=_extract_confidence(payload), is_final=True)
+        return None
+
+    def finish_command_capture(self) -> TranscriptionResult:
+        """Flush buffered command audio and return transcription."""
+        if self._cmd_rec is None:
+            return TranscriptionResult(text="", confidence=0.0, is_final=True)
+        payload = json.loads(self._cmd_rec.FinalResult())
+        text = str(payload.get("text", "")).strip()
+        return TranscriptionResult(text=text, confidence=_extract_confidence(payload), is_final=True)

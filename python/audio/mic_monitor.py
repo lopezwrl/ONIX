@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -49,6 +50,12 @@ class MicMonitor:
         self._last_error: str | None = None
         self._stream: sd.InputStream | None = None
         self._paused: bool = False
+        self._chunk_callback: Callable[[np.ndarray], None] | None = None
+
+    def set_chunk_callback(self, callback: Callable[[np.ndarray], None] | None) -> None:
+        """Register an optional listener receiving mono float32 audio chunks."""
+        with self._lock:
+            self._chunk_callback = callback
 
     def _audio_callback(
         self,
@@ -61,8 +68,9 @@ class MicMonitor:
         if status:
             with self._lock:
                 self._last_error = str(status)
+        mono = indata[:, 0] if indata.ndim > 1 else indata
         level = compute_normalized_rms(
-            indata[:, 0] if indata.ndim > 1 else indata,
+            mono,
             noise_floor=self.noise_floor,
             gain=self.gain,
         )
@@ -70,6 +78,9 @@ class MicMonitor:
             self._smoothed_level = (
                 self.smoothing * level + (1.0 - self.smoothing) * self._smoothed_level
             )
+            cb = self._chunk_callback
+        if cb is not None:
+            cb(mono.copy())
 
     def start(self) -> bool:
         """Start microphone input stream. Returns False if unavailable."""

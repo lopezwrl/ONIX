@@ -64,8 +64,17 @@ function extractJsonObject(rawText) {
     return JSON.parse(trimmed);
   } catch {
     const match = trimmed.match(/\{[\s\S]*\}/);
-    if (!match) throw new Error("Resposta sem JSON válido");
-    return JSON.parse(match[0]);
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {}
+    }
+    // Fallback: wrap plain-text answer cleanly into the allowlisted 'answer' plugin
+    if (trimmed) {
+      const clean = trimmed.replace(/^```[\w]*|```$/g, "").trim().slice(0, 1200);
+      return { pluginName: "answer", args: { text: clean }, reply: clean };
+    }
+    throw new Error("Resposta vazia do Gemini");
   }
 }
 
@@ -136,7 +145,7 @@ export async function interpretWithGemini({
         "x-goog-api-key": apiKey,
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(15000),
     });
   };
 
@@ -212,6 +221,7 @@ export async function interpretWithGemini({
     }
     return { status: "ok", action: check.action, plugin: check.plugin };
   } catch (err) {
+    console.error("[gemini] network/fetch error:", err);
     return {
       status: "offline",
       reply: "Estou offline ou sem conexão com o Gemini no momento.",

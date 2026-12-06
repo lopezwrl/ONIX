@@ -1,4 +1,4 @@
-"""Store API keys, OAuth tokens, or update PIN safely in the OS credential vault."""
+"""Store API keys, OAuth tokens, mobile credentials, or update PIN safely in the OS vault."""
 
 from __future__ import annotations
 
@@ -17,6 +17,10 @@ SECRET_MAP = {
     "gemini": "gemini_api_key",
     "email": "email_oauth_token",
     "tiktok": "tiktok_oauth_token",
+    "telegram_token": "telegram_bot_token",
+    "telegram_chat_id": "telegram_allowed_chat_id",
+    "calendar": "google_calendar_oauth_token",
+    "mobile_token": "mobile_pwa_token",
 }
 
 
@@ -24,7 +28,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Gerenciar segredos no cofre do sistema")
     parser.add_argument(
         "target",
-        choices=["gemini", "email", "tiktok", "pin"],
+        choices=[*SECRET_MAP.keys(), "pin"],
         help="Qual segredo cadastrar/atualizar",
     )
     parser.add_argument("--delete", action="store_true", help="Remove o segredo do cofre")

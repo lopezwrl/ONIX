@@ -9,7 +9,11 @@ import { EncryptedDatabase } from "../src/db.js";
 import { EgressLogger } from "../src/egress_log.js";
 import { buildOAuthPkceRequest } from "../src/integrations/email_oauth.js";
 import { interpretWithGemini, resetGeminiModelCache } from "../src/integrations/gemini.js";
+import { buildCalendarOAuthUrl, createReminderTask, listTodayEvents } from "../src/integrations/google_calendar.js";
 import { interpretWithLocalLLM } from "../src/integrations/local_llm.js";
+import { MobilePwaServer } from "../src/integrations/mobile_pwa.js";
+import { controlPairedPhone } from "../src/integrations/phone_link.js";
+import { TelegramBotBridge } from "../src/integrations/telegram_bot.js";
 import { fetchTikTokAccountSummary } from "../src/integrations/tiktok_api.js";
 import { loadPlugins } from "../src/plugins_loader.js";
 import { CommandRouter } from "../src/router.js";
@@ -415,6 +419,127 @@ test("WebSocket server enforces X-Session-Token on 127.0.0.1 and executes comman
     assert.match(reply.reply, /Agora são/);
   } finally {
     await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Smartphone integrations: Telegram bot, Mobile PWA, Phone Link, and Google Calendar", async () => {
+  const dir = makeTempDir("mobile");
+  const db = new EncryptedDatabase(path.join(dir, "m.db"), "mobile-secret-key-1234567890");
+  const egress = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const registry = await loadPlugins(path.join(ROOT_DIR, "brain", "plugins"));
+  const security = new SecurityGuard({ maxFailures: 3, lockoutSeconds: 30 });
+  const cfg = structuredClone(CONFIG);
+  cfg.integrations.gemini.enabled = false;
+
+  const router = new CommandRouter({
+    config: cfg,
+    rootDir: ROOT_DIR,
+    db,
+    security,
+    pluginRegistry: registry,
+    egressLogger: egress,
+    dryRun: true,
+    verifyRemotePin: (pin) => pin === "4829",
+  });
+
+  const pwa = new MobilePwaServer({
+    host: "127.0.0.1",
+    port: 0,
+    token: "mobile-pair-token-12345",
+    router,
+  });
+
+  try {
+    // 1. Telegram bot allowlist + high-risk confirm + PIN
+    const sentMessages = [];
+    const tg = new TelegramBotBridge({
+      token: "bot-token-123",
+      allowedChatId: "999001",
+      router,
+      egressLogger: egress,
+      fetchFn: async (_url, opts) => {
+        sentMessages.push(JSON.parse(opts.body));
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+    });
+    const unauth = await tg.handleIncomingText("111222", "que horas são");
+    assert.equal(unauth.status, "denied");
+
+    const tgClock = await tg.handleIncomingText("999001", "que horas são");
+    assert.equal(tgClock.status, "ok");
+    assert.equal(sentMessages.length, 1);
+
+    const tgPower1 = await tg.handleIncomingText("999001", "desligar computador");
+    assert.equal(tgPower1.status, "needs_confirmation");
+    const tgPower2 = await tg.handleIncomingText("999001", "sim");
+    assert.equal(tgPower2.status, "needs_pin");
+    const tgPower3 = await tg.handleIncomingText("999001", "4829");
+    assert.equal(tgPower3.status, "ok");
+
+    // 2. Mobile PWA server
+    const info = await pwa.start();
+    const htmlRes = await fetch(`http://127.0.0.1:${info.port}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(await htmlRes.text(), /Ônix Mobile/);
+
+    const badApi = await fetch(`http://127.0.0.1:${info.port}/api/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Mobile-Token": "wrong" },
+      body: JSON.stringify({ text: "que horas são" }),
+    });
+    assert.equal(badApi.status, 401);
+
+    const okApi = await fetch(`http://127.0.0.1:${info.port}/api/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Mobile-Token": "mobile-pair-token-12345" },
+      body: JSON.stringify({ text: "quanto é 2 + 2" }),
+    });
+    assert.equal(okApi.status, 200);
+    const okData = await okApi.json();
+    assert.match(okData.reply, /4/);
+
+    // 3. Phone Link (KDE Connect / ADB)
+    const ringRes = await controlPairedPhone({
+      action: "ring",
+      execFileFn: async () => ({ stdout: "" }),
+    });
+    assert.equal(ringRes.status, "ok");
+
+    const batRes = await controlPairedPhone({
+      action: "battery",
+      execFileFn: async () => ({ stdout: "  level: 87\n" }),
+    });
+    assert.match(batRes.reply, /87 por cento/);
+
+    const badLink = await controlPairedPhone({ action: "send_link", url: "http://insecure.local" });
+    assert.equal(badLink.status, "denied");
+
+    // 4. Google Calendar / Tasks OAuth
+    const calAuth = buildCalendarOAuthUrl({ clientId: "cal-cid" });
+    assert.match(calAuth.url, /calendar\.events/);
+    const calList = await listTodayEvents({
+      accessToken: "cal-tok",
+      egressLogger: egress,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ items: [{ summary: "Reunião Ônix" }] }),
+      }),
+    });
+    assert.equal(calList.status, "ok");
+    assert.match(calList.reply, /Reunião Ônix/);
+
+    const taskRes = await createReminderTask({
+      title: "Revisar PR",
+      accessToken: "cal-tok",
+      egressLogger: egress,
+      fetchFn: async () => ({ ok: true, json: async () => ({ id: "t1" }) }),
+    });
+    assert.equal(taskRes.status, "ok");
+    assert.match(taskRes.reply, /Revisar PR/);
+  } finally {
+    await pwa.close();
+    db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

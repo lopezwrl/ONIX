@@ -148,12 +148,17 @@ def _start_brain_process(
     if ephemeral_keys:
         env["ASSISTENTE_DB_PATH"] = str(ROOT_DIR / "data" / f"ephemeral_{os.getpid()}.db")
 
-    # Inject stored OAuth/API secrets from OS keyring if configured
+    # Inject stored OAuth/API/mobile secrets from OS keyring if configured
     if not ephemeral_keys:
         for env_key, vault_key in (
             ("GEMINI_API_KEY", "gemini_api_key"),
             ("EMAIL_OAUTH_TOKEN", "email_oauth_token"),
             ("TIKTOK_OAUTH_TOKEN", "tiktok_oauth_token"),
+            ("TELEGRAM_BOT_TOKEN", "telegram_bot_token"),
+            ("TELEGRAM_ALLOWED_CHAT_ID", "telegram_allowed_chat_id"),
+            ("GOOGLE_CALENDAR_OAUTH_TOKEN", "google_calendar_oauth_token"),
+            ("MOBILE_PWA_TOKEN", "mobile_pwa_token"),
+            ("ASSISTENTE_PIN_HASH", "user_pin_hash"),
         ):
             if env_key not in env:
                 try:

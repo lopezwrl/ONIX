@@ -403,9 +403,18 @@ class FloatingOrbWindow(QWidget):
         history_action.triggered.connect(self._show_history)
 
         integ_menu = menu.addMenu("Integrações")
-        for key, label in (("email", "E-mail (OAuth)"), ("tiktok", "TikTok (API Oficial)"), ("gemini", "Gemini API")):
+        for key, label in (
+            ("email", "E-mail (OAuth)"),
+            ("tiktok", "TikTok (API Oficial)"),
+            ("gemini", "Gemini API"),
+            ("telegram", "Telegram (Celular)"),
+            ("calendar", "Agenda Google (OAuth)"),
+        ):
             act = integ_menu.addAction(f"Alternar {label}")
             act.triggered.connect(lambda _c=False, k=key: self._toggle_integration(k))
+
+        mobile_action = menu.addAction("Painel Celular (Wi-Fi)")
+        mobile_action.triggered.connect(self._show_mobile_info)
 
         config_action = menu.addAction("Configurações")
         config_action.triggered.connect(self._open_config)
@@ -449,6 +458,28 @@ class FloatingOrbWindow(QWidget):
             return
         resp = self.brain_client.request({"type": "toggle_integration", "name": name})
         QMessageBox.information(self, "Integrações", str(resp.get("reply", "Atualizado.")))
+
+    def _show_mobile_info(self) -> None:
+        if self.brain_client is None:
+            QMessageBox.information(self, "Painel Celular", "Cérebro Node não conectado.")
+            return
+        resp = self.brain_client.request({"type": "mobile_info"})
+        info = resp.get("info")
+        if not info:
+            QMessageBox.information(
+                self,
+                "Painel Celular (Wi-Fi)",
+                "Painel PWA desativado.\nPara ativar: defina integrations.mobile_pwa.enabled = true em config/default.json e cadastre um token com scripts\\set_secret.py mobile_token.",
+            )
+            return
+        ips = info.get("lanIps") or ["127.0.0.1"]
+        port = info.get("port", 8788)
+        urls = "\n".join(f"http://{ip}:{port}" for ip in ips)
+        QMessageBox.information(
+            self,
+            "Painel Celular (Wi-Fi)",
+            f"Acesse no navegador do seu celular (mesmo Wi-Fi):\n{urls}\n\nInforme o token cadastrado em mobile_token.",
+        )
 
     def _open_config(self) -> None:
         cfg_path = Path(DEFAULT_CONFIG_PATH)

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -6,9 +7,20 @@ import { WebSocketServer } from "ws";
 
 import { EncryptedDatabase } from "./db.js";
 import { EgressLogger } from "./egress_log.js";
+import { MobilePwaServer } from "./integrations/mobile_pwa.js";
+import { TelegramBotBridge } from "./integrations/telegram_bot.js";
 import { loadPlugins } from "./plugins_loader.js";
 import { CommandRouter } from "./router.js";
 import { SecurityGuard, timingSafeTokenEqual } from "./security.js";
+
+function makeRemotePinVerifier(storedHash = process.env.ASSISTENTE_PIN_HASH) {
+  return (pin) => {
+    if (!storedHash || !storedHash.includes("$")) return false;
+    const [salt, expected] = storedHash.split("$", 2);
+    const actual = crypto.pbkdf2Sync(String(pin || "").trim(), salt, 150000, 32, "sha256").toString("hex");
+    return timingSafeTokenEqual(actual, expected);
+  };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, "..", "..");
@@ -65,7 +77,28 @@ export async function startBrainServer({
     security,
     pluginRegistry,
     egressLogger,
+    verifyRemotePin: makeRemotePinVerifier(),
   });
+
+  const telegramBot = new TelegramBotBridge({ router, egressLogger });
+  router.telegramBot = telegramBot;
+  if (router.isIntegrationEnabled("telegram") && telegramBot.isConfigured) {
+    telegramBot.start();
+  }
+
+  let mobilePwa = null;
+  const pwaCfg = config?.integrations?.mobile_pwa || {};
+  const pwaToken = process.env.MOBILE_PWA_TOKEN;
+  if (pwaCfg.enabled && pwaToken) {
+    mobilePwa = new MobilePwaServer({
+      host: pwaCfg.host || "0.0.0.0",
+      port: Number(pwaCfg.port ?? 8788),
+      token: pwaToken,
+      router,
+    });
+    const info = await mobilePwa.start();
+    router.mobilePwaInfo = info;
+  }
 
   const httpServer = http.createServer((_req, res) => {
     res.writeHead(404);
@@ -113,6 +146,8 @@ export async function startBrainServer({
     router,
     pluginRegistry,
     async close() {
+      telegramBot.stop();
+      if (mobilePwa) await mobilePwa.close();
       for (const client of wss.clients) {
         client.close();
       }

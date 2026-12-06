@@ -96,6 +96,17 @@
     "tiktok": {
       "enabled": false
     },
+    "telegram": {
+      "enabled": false
+    },
+    "calendar": {
+      "enabled": false
+    },
+    "mobile_pwa": {
+      "enabled": false,
+      "host": "0.0.0.0",
+      "port": 8788
+    },
     "local_llm": {
       "enabled": false,
       "binary_path": "models/llm/llama-cli.exe",

@@ -18,6 +18,9 @@ export class CommandRouter {
     egressLogger,
     fetchFn = fetch,
     dryRun = false,
+    verifyRemotePin = null,
+    telegramBot = null,
+    mobilePwaInfo = null,
   }) {
     this.config = config;
     this.rootDir = rootDir;
@@ -27,12 +30,17 @@ export class CommandRouter {
     this.egressLogger = egressLogger;
     this.fetchFn = fetchFn;
     this.dryRun = dryRun;
+    this.verifyRemotePin = verifyRemotePin;
+    this.telegramBot = telegramBot;
+    this.mobilePwaInfo = mobilePwaInfo;
     this.pendingRequests = new Map();
 
     this.integrationState = new Map([
       ["email", Boolean(config?.integrations?.email?.enabled)],
       ["tiktok", Boolean(config?.integrations?.tiktok?.enabled)],
       ["gemini", config?.integrations?.gemini?.enabled !== false],
+      ["telegram", Boolean(config?.integrations?.telegram?.enabled)],
+      ["calendar", Boolean(config?.integrations?.calendar?.enabled)],
     ]);
 
     for (const [name, enabled] of this.integrationState.entries()) {
@@ -65,6 +73,10 @@ export class CommandRouter {
     if (type === "history_list") {
       const entries = this.db.getRecentHistory(Math.min(200, Number(msg.limit || 50)));
       return { id, status: "ok", entries };
+    }
+
+    if (type === "mobile_info") {
+      return { id, status: "ok", info: this.mobilePwaInfo };
     }
 
     if (type === "toggle_integration") {
@@ -365,6 +377,7 @@ export class CommandRouter {
       egressLogger: this.egressLogger,
       fetchFn: this.fetchFn,
       dryRun: this.dryRun,
+      telegramBot: this.telegramBot,
       transcript: normalizeText(rawTranscript),
       rawTranscript,
       matchedPhrase,

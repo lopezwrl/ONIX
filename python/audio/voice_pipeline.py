@@ -212,6 +212,11 @@ class VoicePipeline:
             self.on_emergency_pause()
             return
 
+        if len(text.strip()) < 3 or confidence < 0.42:
+            logger.info("[IGNORED_NOISE] Comando muito curto ou baixa confiança (conf=%.2f)", confidence)
+            self.on_state(OrbState.SLEEPING)
+            return
+
         self.on_state(OrbState.THINKING)
         self._maybe_save_raw_audio(audio)
 
@@ -297,6 +302,8 @@ class VoicePipeline:
     def _activate_listening(self, include_preroll: bool) -> None:
         self.on_state(OrbState.LISTENING)
         play_listening_chime(int(self.config.get("audio", {}).get("sample_rate", 16000)))
+        time.sleep(0.18)
+        self._drain_queue()
         preroll = list(self._preroll) if include_preroll else []
         text, conf, audio = self._listen_utterance(
             timeout_sec=self.listen_timeout_sec,
@@ -307,6 +314,7 @@ class VoicePipeline:
         else:
             logger.info("[LISTEN_TIMEOUT] Nenhuma fala detectada após ativação.")
             self.on_state(OrbState.SLEEPING)
+        time.sleep(0.45)
         self._preroll.clear()
         self._drain_queue()
         self.vosk.reset_wake()
@@ -342,7 +350,17 @@ class VoicePipeline:
                     self._drain_queue()
                     continue
                 if wake_hit == "wake":
-                    logger.info("[WAKE] Palavra de ativação detectada")
+                    # Require actual voice energy in preroll to prevent silent room noise triggers
+                    recent = list(self._preroll)[-20:]
+                    peak_rms = max(
+                        (compute_normalized_rms(c, noise_floor=0.008, gain=8.0) for c in recent),
+                        default=0.0,
+                    )
+                    if peak_rms < 0.05:
+                        logger.info("[WAKE_IGNORED] Energia muito baixa (rms=%.3f)", peak_rms)
+                        self._preroll.clear()
+                        continue
+                    logger.info("[WAKE] Palavra de ativação detectada (rms=%.3f)", peak_rms)
                     self._activate_listening(include_preroll=True)
             except Exception as exc:
                 logger.exception("[PIPELINE_ERROR] %s", exc)

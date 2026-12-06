@@ -36,8 +36,9 @@ class _MemoryBackend:
 
 def test_vosk_helpers_and_missing_model(tmp_path: Path) -> None:
     assert normalize_pt("Computador, Silêncio Total!") == "computador, silencio total!"
-    engine = VoskEngine(model_path=tmp_path / "missing-vosk", wake_words=["computador", "assistente"])
-    assert engine.wake_words == ["computador", "assistente"]
+    engine = VoskEngine(model_path=tmp_path / "missing-vosk", wake_words=["ônix", "computador", "assistente"])
+    assert engine.wake_words == ["onix", "computador", "assistente"]
+    assert engine.wake_words_grammar == ["ônix", "computador", "assistente"]
     assert engine.load() is False
     assert engine.is_ready is False
     pcm = engine._to_pcm16_bytes(np.array([0.0, 0.5, -0.5], dtype=np.float32))

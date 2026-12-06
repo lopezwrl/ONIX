@@ -104,6 +104,17 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     });
     assert.equal(clockRes.status, "ok");
 
+    const idRes = await router.handleMessage({
+      id: "1a",
+      type: "command",
+      text: "ônix qual seu nome",
+      confidence: 0.9,
+      speakerVerified: true,
+      speakerScore: 0.82,
+    });
+    assert.equal(idRes.status, "ok");
+    assert.match(idRes.reply, /Ônix/);
+
     const emailRes = await router.handleMessage({
       id: "1b",
       type: "command",

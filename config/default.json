@@ -16,8 +16,9 @@
     "device": null
   },
   "stt": {
-    "wake_word": "computador",
-    "wake_words": ["computador", "assistente"],
+    "assistant_name": "Ônix",
+    "wake_word": "ônix",
+    "wake_words": ["ônix", "computador", "assistente"],
     "emergency_phrase": "silêncio total",
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
     "listen_timeout_sec": 7.0,

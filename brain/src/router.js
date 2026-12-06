@@ -159,8 +159,8 @@ export class CommandRouter {
       });
     }
 
-    // 2. Free-form online Gemini API (if enabled)
-    if (this.isIntegrationEnabled("gemini")) {
+    // 2. Free-form online Gemini API (if enabled AND key configured)
+    if (this.isIntegrationEnabled("gemini") && process.env.GEMINI_API_KEY) {
       const gem = await interpretWithGemini({
         transcript: text,
         config: { ...this.config, integrations: { ...this.config.integrations, gemini: { ...this.config?.integrations?.gemini, enabled: true } } },

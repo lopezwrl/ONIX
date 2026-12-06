@@ -91,6 +91,7 @@ class VoicePipeline:
         self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=160)
         self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=65)
         self._manual_trigger = threading.Event()
+        self._is_speaking = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -120,6 +121,8 @@ class VoicePipeline:
         self._manual_trigger.set()
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
+        if self._is_speaking.is_set():
+            return
         try:
             self._queue.put_nowait(chunk)
         except queue.Full:
@@ -187,6 +190,7 @@ class VoicePipeline:
             self.on_state(final_state)
             return
         logger.info("[SPEAK] %s", text)
+        self._is_speaking.set()
         try:
             if self.tts.is_ready:
                 self.on_state(OrbState.SPEAKING)
@@ -194,6 +198,11 @@ class VoicePipeline:
         except Exception as exc:
             logger.exception("[TTS_ERROR] %s", exc)
         finally:
+            time.sleep(0.15)
+            self._drain_queue()
+            self._preroll.clear()
+            self.vosk.reset_wake()
+            self._is_speaking.clear()
             self.on_speaking_level(0.0)
             self.on_state(final_state)
 
@@ -297,9 +306,10 @@ class VoicePipeline:
             self._handle_command(text, conf, audio)
         else:
             logger.info("[LISTEN_TIMEOUT] Nenhuma fala detectada após ativação.")
-            self._speak("Não ouvi o comando.", final_state=OrbState.SLEEPING)
+            self.on_state(OrbState.SLEEPING)
         self._preroll.clear()
         self._drain_queue()
+        self.vosk.reset_wake()
 
     def _run(self) -> None:
         while not self._stop_event.is_set():

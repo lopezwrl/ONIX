@@ -40,7 +40,7 @@ class VoskEngine:
         self,
         model_path: str | Path,
         sample_rate: int = 16000,
-        wake_word: str = "computador",
+        wake_word: str = "ônix",
         wake_words: list[str] | None = None,
         emergency_phrase: str = "silêncio total",
         openwakeword_model_path: str | Path | None = None,
@@ -48,10 +48,13 @@ class VoskEngine:
         self.model_path = Path(model_path)
         self.sample_rate = sample_rate
         raw_words = wake_words if wake_words else [wake_word]
-        self.wake_words = [normalize_pt(w) for w in raw_words if normalize_pt(w)]
-        if not self.wake_words:
-            self.wake_words = ["computador"]
+        # Keep exact Portuguese lowercase/accents for Vosk lexicon (e.g. "ônix")
+        self.wake_words_grammar = [w.lower().strip() for w in raw_words if w.strip()]
+        if not self.wake_words_grammar:
+            self.wake_words_grammar = ["ônix"]
+        self.wake_words = [normalize_pt(w) for w in self.wake_words_grammar]
         self.wake_word = self.wake_words[0]
+        self.emergency_phrase_grammar = emergency_phrase.lower().strip()
         self.emergency_phrase = normalize_pt(emergency_phrase)
         self.openwakeword_model_path = Path(openwakeword_model_path) if openwakeword_model_path else None
 
@@ -59,6 +62,7 @@ class VoskEngine:
         self._wake_rec: Any = None
         self._cmd_rec: Any = None
         self._oww_session: Any = None
+        self._last_partial_wake: str = ""
 
     @property
     def is_ready(self) -> bool:
@@ -73,10 +77,10 @@ class VoskEngine:
         SetLogLevel(-1)
         self._model = Model(str(self.model_path))
         grammar_words: list[str] = []
-        for ww in self.wake_words:
+        for ww in self.wake_words_grammar:
             grammar_words.append(ww)
-            grammar_words.append(f"{ww} {self.emergency_phrase}")
-        grammar_words.append(self.emergency_phrase)
+            grammar_words.append(f"{ww} {self.emergency_phrase_grammar}")
+        grammar_words.append(self.emergency_phrase_grammar)
         grammar_words.append("[unk]")
         grammar = json.dumps(grammar_words, ensure_ascii=False)
 
@@ -92,6 +96,11 @@ class VoskEngine:
             )
         return True
 
+    def reset_wake(self) -> None:
+        self._last_partial_wake = ""
+        if self._wake_rec is not None:
+            self._wake_rec.Reset()
+
     @staticmethod
     def _to_pcm16_bytes(audio_float32: np.ndarray) -> bytes:
         clipped = np.clip(audio_float32, -1.0, 1.0)
@@ -104,18 +113,34 @@ class VoskEngine:
             return None
         pcm = self._to_pcm16_bytes(audio_float32)
         accepted = self._wake_rec.AcceptWaveform(pcm)
-        raw = self._wake_rec.Result() if accepted else self._wake_rec.PartialResult()
-        payload = json.loads(raw)
-        text = normalize_pt(payload.get("text") or payload.get("partial") or "")
-        if not text:
-            return None
-        if self.emergency_phrase in text:
-            self._wake_rec.Reset()
-            return "emergency"
-        for ww in self.wake_words:
-            if ww in text.split():
+        if accepted:
+            payload = json.loads(self._wake_rec.Result())
+            text = normalize_pt(payload.get("text") or "")
+            self._last_partial_wake = ""
+            if not text:
+                return None
+            if self.emergency_phrase in text:
                 self._wake_rec.Reset()
-                return "wake"
+                return "emergency"
+            tokens = text.split()
+            for ww in self.wake_words:
+                if ww in tokens:
+                    self._wake_rec.Reset()
+                    return "wake"
+            return None
+
+        # Require two consecutive identical partial hits to avoid transient noise false triggers
+        partial = normalize_pt(json.loads(self._wake_rec.PartialResult()).get("partial") or "")
+        if not partial or partial == "[unk]":
+            self._last_partial_wake = ""
+            return None
+        tokens = partial.split()
+        hit_ww = next((ww for ww in self.wake_words if ww in tokens), "")
+        if hit_ww and hit_ww == self._last_partial_wake:
+            self._wake_rec.Reset()
+            self._last_partial_wake = ""
+            return "wake"
+        self._last_partial_wake = hit_ww
         return None
 
     def start_command_capture(self) -> None:

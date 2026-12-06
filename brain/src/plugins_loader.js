@@ -58,7 +58,7 @@ export async function loadPlugins(pluginsDir) {
  * 2) Fuzzy match for minor offline STT typos (similarity >= 0.78)
  */
 export function matchPluginByPhrase(transcript, pluginRegistry) {
-  const norm = normalizeText(transcript).replace(/^(computador|assistente|chat)\s+/i, "").trim();
+  const norm = normalizeText(transcript).replace(/^(onix|computador|assistente|chat)\s+/i, "").trim();
   if (!norm) return null;
 
   let best = null;

@@ -186,9 +186,10 @@ class FloatingOrbWindow(QWidget):
         self._speaking_level = max(0.0, min(1.0, level))
 
     def _update_tooltip(self) -> None:
+        name = str(self.config.get("stt", {}).get("assistant_name", "Ônix"))
         label = STATE_VISUALS[self._state].label_pt
         suffix = " (Escuta pausada)" if self._is_paused else ""
-        self.setToolTip(f"Assistente: {label}{suffix}\nDuplo clique: falar agora | Clique: menu")
+        self.setToolTip(f"{name}: {label}{suffix}\nDuplo clique: falar agora | Clique: menu")
 
     def toggle_pause(self) -> None:
         self._is_paused = not self._is_paused

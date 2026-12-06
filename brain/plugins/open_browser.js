@@ -22,6 +22,7 @@ export default {
     "tocar musica",
     "colocar musica",
     "ouvir musica",
+    "tocar ",
     "tocar no youtube",
     "abrir youtube",
     "abrir github",

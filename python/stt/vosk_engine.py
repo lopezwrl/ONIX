@@ -103,7 +103,13 @@ class VoskEngine:
 
     @staticmethod
     def _to_pcm16_bytes(audio_float32: np.ndarray) -> bytes:
-        clipped = np.clip(audio_float32, -1.0, 1.0)
+        # Boost quiet laptop mics safely toward optimal Vosk dynamic range without clipping
+        arr = np.asarray(audio_float32, dtype=np.float32)
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if 0.005 < peak < 0.25:
+            gain = min(4.5, 0.35 / peak)
+            arr = arr * gain
+        clipped = np.clip(arr, -1.0, 1.0)
         pcm16 = (clipped * 32767.0).astype(np.int16)
         return pcm16.tobytes()
 

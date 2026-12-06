@@ -8,7 +8,7 @@ export default {
     additionalProperties: false,
     required: ["text"],
     properties: {
-      text: { type: "string", minLength: 1, maxLength: 600 },
+      text: { type: "string", minLength: 1, maxLength: 1200 },
     },
   },
   async execute(args) {

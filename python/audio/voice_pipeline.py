@@ -31,17 +31,17 @@ logger = logging.getLogger("assistente.voice")
 
 
 def play_listening_chime(sample_rate: int = 22050) -> None:
-    """Play a crisp, clearly audible two-tone 'plim' confirming listening started."""
+    """Play a loud, clear harmonic two-tone 'plim' confirming listening started."""
     try:
         sr = 22050
-        d1, d2 = 0.085, 0.135
+        d1, d2 = 0.095, 0.16
         t1 = np.linspace(0.0, d1, int(d1 * sr), endpoint=False, dtype=np.float32)
         t2 = np.linspace(0.0, d2, int(d2 * sr), endpoint=False, dtype=np.float32)
-        env1 = np.exp(-t1 * 18.0) * np.sin(np.pi * np.minimum(1.0, t1 / 0.012) * 0.5)
-        env2 = np.exp(-t2 * 14.0) * np.sin(np.pi * np.minimum(1.0, t2 / 0.012) * 0.5)
-        tone1 = 0.36 * env1 * np.sin(2.0 * np.pi * 880.0 * t1)
-        tone2 = 0.40 * env2 * np.sin(2.0 * np.pi * 1318.5 * t2)
-        chime = np.concatenate([tone1, tone2]).astype(np.float32)
+        env1 = np.exp(-t1 * 16.0) * np.sin(np.pi * np.minimum(1.0, t1 / 0.01) * 0.5)
+        env2 = np.exp(-t2 * 12.0) * np.sin(np.pi * np.minimum(1.0, t2 / 0.01) * 0.5)
+        tone1 = env1 * (0.58 * np.sin(2.0 * np.pi * 880.0 * t1) + 0.18 * np.sin(2.0 * np.pi * 1760.0 * t1))
+        tone2 = env2 * (0.64 * np.sin(2.0 * np.pi * 1318.5 * t2) + 0.20 * np.sin(2.0 * np.pi * 2637.0 * t2))
+        chime = np.clip(np.concatenate([tone1, tone2]), -0.95, 0.95).astype(np.float32)
         sd.play(chime, samplerate=sr, blocking=True)
     except Exception as exc:
         logger.warning("Falha ao tocar chime: %s", exc)

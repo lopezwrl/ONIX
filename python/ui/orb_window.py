@@ -135,6 +135,7 @@ class FloatingOrbWindow(QWidget):
         self._state: OrbState = OrbState.SLEEPING
         self._speaking_level: float = 0.0
         self._is_paused: bool = False
+        self._hide_when_sleeping: bool = bool(ui_cfg.get("hide_when_sleeping", False))
         self._phase: float = 0.0
         self._rot_angle: float = 0.0
         self._last_tick: float = time.monotonic()
@@ -184,6 +185,12 @@ class FloatingOrbWindow(QWidget):
     def set_state(self, new_state: OrbState) -> None:
         if new_state != self._state:
             self._state = new_state
+            if self._hide_when_sleeping:
+                if new_state == OrbState.SLEEPING:
+                    self.hide()
+                else:
+                    self.show()
+                    self.raise_()
             self._update_tooltip()
             self._last_render_key = None
             self.update()
@@ -386,6 +393,11 @@ class FloatingOrbWindow(QWidget):
         voice_lock_action.setChecked(self._enforce_voiceprint)
         voice_lock_action.toggled.connect(self._toggle_voice_lock)
 
+        hide_sleep_action = menu.addAction("Ocultar quando dormindo")
+        hide_sleep_action.setCheckable(True)
+        hide_sleep_action.setChecked(self._hide_when_sleeping)
+        hide_sleep_action.toggled.connect(self._toggle_hide_when_sleeping)
+
         history_action = menu.addAction("Ver histórico")
         history_action.triggered.connect(self._show_history)
 
@@ -411,6 +423,13 @@ class FloatingOrbWindow(QWidget):
     def _toggle_voice_lock(self, enabled: bool) -> None:
         self._enforce_voiceprint = bool(enabled)
         self.voice_lock_toggled.emit(self._enforce_voiceprint)
+
+    def _toggle_hide_when_sleeping(self, enabled: bool) -> None:
+        self._hide_when_sleeping = bool(enabled)
+        if self._hide_when_sleeping and self._state == OrbState.SLEEPING:
+            self.hide()
+        else:
+            self.show()
 
     def _show_history(self) -> None:
         if self.brain_client is None:

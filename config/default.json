@@ -5,6 +5,7 @@
     "corner": "bottom-right",
     "max_fps": 30,
     "draggable": true,
+    "hide_when_sleeping": false,
     "emergency_hotkey": "Ctrl+Alt+Shift+K"
   },
   "audio": {

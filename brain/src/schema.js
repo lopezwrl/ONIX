@@ -9,7 +9,7 @@ const llmActionSchema = {
   properties: {
     pluginName: { type: "string", minLength: 1, maxLength: 64 },
     args: { type: "object", additionalProperties: true },
-    reply: { type: "string", maxLength: 500 },
+    reply: { type: "string", maxLength: 1200 },
   },
 };
 

@@ -50,6 +50,7 @@ export async function fetchUnreadSummary({
   provider = "gmail",
   accessToken = process.env.EMAIL_OAUTH_TOKEN,
   maxSubjects = 3,
+  searchQuery = "",
   egressLogger,
   fetchFn = fetch,
 }) {
@@ -62,11 +63,14 @@ export async function fetchUnreadSummary({
 
   try {
     if (provider === "outlook") {
-      const url = `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$filter=isRead eq false&$top=${maxSubjects}&$select=subject,from`;
+      const filterPart = searchQuery
+        ? `$search=${encodeURIComponent(`"${searchQuery}"`)}&$top=${maxSubjects}`
+        : `$filter=isRead eq false&$top=${maxSubjects}`;
+      const url = `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?${filterPart}&$select=subject,from,bodyPreview`;
       egressLogger.log({
         destination: url,
         category: "email_oauth_read",
-        summary: "Consulta de e-mails não lidos (Outlook)",
+        summary: searchQuery ? `Busca de e-mails (${searchQuery}) (Outlook)` : "Consulta de e-mails não lidos (Outlook)",
         authorizedByVoice: true,
       });
       const res = await fetchFn(url, {
@@ -80,14 +84,16 @@ export async function fetchUnreadSummary({
         status: "ok",
         unreadCount: items.length,
         subjects: items.map((m) => m.subject || "(sem assunto)"),
+        previews: items.map((m) => m.bodyPreview || ""),
       };
     }
 
-    const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=${maxSubjects}`;
+    const q = searchQuery ? `q=${encodeURIComponent(searchQuery)}` : "q=is:unread";
+    const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?${q}&maxResults=${maxSubjects}`;
     egressLogger.log({
       destination: listUrl,
       category: "email_oauth_read",
-      summary: "Consulta de e-mails não lidos (Gmail)",
+      summary: searchQuery ? `Busca de e-mails (${searchQuery}) (Gmail)` : "Consulta de e-mails não lidos (Gmail)",
       authorizedByVoice: true,
     });
     const listRes = await fetchFn(listUrl, {
@@ -100,6 +106,7 @@ export async function fetchUnreadSummary({
     const unreadCount = Number(listData.resultSizeEstimate ?? messages.length);
 
     const subjects = [];
+    const previews = [];
     for (const msg of messages.slice(0, maxSubjects)) {
       const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msg.id)}?format=metadata&metadataHeaders=Subject`;
       egressLogger.log({
@@ -116,9 +123,10 @@ export async function fetchUnreadSummary({
         const mJson = await mRes.json();
         const subjHeader = (mJson?.payload?.headers || []).find((h) => h.name?.toLowerCase() === "subject");
         subjects.push(subjHeader?.value || "(sem assunto)");
+        if (mJson?.snippet) previews.push(mJson.snippet);
       }
     }
-    return { status: "ok", unreadCount, subjects };
+    return { status: "ok", unreadCount, subjects, previews };
   } catch (err) {
     return {
       status: "offline",

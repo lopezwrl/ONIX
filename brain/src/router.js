@@ -186,13 +186,38 @@ export class CommandRouter {
         systemProfile: this.systemProfile,
       });
       if (gem.status === "ok") {
+        if (gem.isMulti && Array.isArray(gem.actions) && gem.actions.length > 1) {
+          const replies = [];
+          for (const step of gem.actions) {
+            if (step.plugin.risk !== "low") {
+              return this._dispatchPlugin({
+                id,
+                commandId,
+                plugin: step.plugin,
+                args: step.action.args,
+                matchedPhrase: "",
+                rawTranscript: cleanText,
+              });
+            }
+            const stepRes = await this._executePlugin({
+              id,
+              commandId,
+              plugin: step.plugin,
+              args: step.action.args,
+              matchedPhrase: "",
+              rawTranscript: cleanText,
+            });
+            if (stepRes.reply) replies.push(stepRes.reply);
+          }
+          return { id, status: "ok", reply: gem.reply || replies.join(" ") };
+        }
         return this._dispatchPlugin({
           id,
           commandId,
           plugin: gem.plugin,
           args: gem.action.args,
           matchedPhrase: "",
-          rawTranscript: text,
+          rawTranscript: cleanText,
           suggestedReply: gem.action.reply,
         });
       }

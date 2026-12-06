@@ -243,6 +243,48 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(tvRes.status, "ok");
     assert.match(tvRes.reply, /teamviewer/i);
 
+    // Whisper punctuation + 'Abra o WhatsApp.' + 'Entre no GitHub.' + 'Mande uma mensagem no WhatsApp'
+    router.systemProfile.installedApps.whatsapp = "shell:AppsFolder\\WhatsApp!App";
+    const waRes = await router.handleMessage({
+      id: "1l",
+      type: "command",
+      text: "Abra o WhatsApp.",
+      speakerVerified: true,
+    });
+    assert.equal(waRes.status, "ok");
+    assert.match(waRes.reply, /whatsapp/i);
+
+    const ghRes = await router.handleMessage({
+      id: "1m",
+      type: "command",
+      text: "Entre no GitHub.",
+      speakerVerified: true,
+    });
+    assert.equal(ghRes.status, "ok");
+    assert.match(ghRes.reply, /github\.com/i);
+
+    const waMsgReq = await router.handleMessage({
+      id: "1n",
+      type: "command",
+      text: "Mande uma mensagem no WhatsApp dizendo tudo bem.",
+      speakerVerified: true,
+    });
+    assert.equal(waMsgReq.status, "needs_confirmation");
+
+    // Multi-action Gemini schema validation
+    const multiValid = validateStructuredAction(
+      {
+        actions: [
+          { pluginName: "clock", args: { mode: "time" }, reply: "Vendo hora" },
+          { pluginName: "open_browser", args: { site: "github" }, reply: "Abrindo GitHub" },
+        ],
+        reply: "Hora e GitHub abertos.",
+      },
+      registry
+    );
+    assert.equal(multiValid.valid, true);
+    assert.equal(multiValid.isMulti, true);
+
     const emailRes = await router.handleMessage({
       id: "1b",
       type: "command",

@@ -37,6 +37,8 @@ function scanStartMenuShortcuts() {
   const roots = [
     path.join(process.env.ProgramData || "C:\\ProgramData", "Microsoft", "Windows", "Start Menu", "Programs"),
     path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Microsoft", "Windows", "Start Menu", "Programs"),
+    path.join(os.homedir(), "Desktop"),
+    path.join(process.env.PUBLIC || "C:\\Users\\Public", "Desktop"),
   ];
 
   const walk = (dir, depth = 0) => {
@@ -129,8 +131,32 @@ export async function detectSystemProfile() {
 
   const shortcuts = scanStartMenuShortcuts();
   const storeApps = await scanStoreApps();
-  // Merge: Start Menu shortcuts + Windows Store / UWP apps (e.g. WhatsApp Desktop)
+  // Merge: Start Menu + Desktop shortcuts + Windows Store / UWP apps
   const installedApps = { ...storeApps, ...shortcuts };
+
+  // Explicit fallback check for common Windows Desktop / Store apps
+  const localWhatsApp = path.join(os.homedir(), "AppData", "Local", "WhatsApp", "WhatsApp.exe");
+  if (!installedApps.whatsapp) {
+    if (fs.existsSync(localWhatsApp)) {
+      installedApps.whatsapp = localWhatsApp;
+    } else if (process.platform === "win32") {
+      try {
+        const { stdout } = await execFileAsync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            "(Get-AppxPackage *WhatsApp* | Select-Object -First 1).PackageFamilyName",
+          ],
+          { shell: false, timeout: 3000, windowsHide: true }
+        );
+        const fam = stdout.trim();
+        if (fam) {
+          installedApps.whatsapp = `shell:AppsFolder\\${fam}!App`;
+        }
+      } catch {}
+    }
+  }
 
   return {
     os: process.platform,

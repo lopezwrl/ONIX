@@ -5,15 +5,20 @@ export default {
   description: "Abre um aplicativo instalado no PC (ex.: TeamViewer, WhatsApp, Bloco de Notas, Calculadora).",
   phrases: [
     "abrir bloco de notas",
+    "abra bloco de notas",
     "abre bloco de notas",
     "abrir notepad",
     "abrir calculadora",
+    "abra a calculadora",
     "abre calculadora",
     "abrir explorador",
+    "abra o explorador",
     "abre explorador",
     "abrir whatsapp",
+    "abra o whatsapp",
     "abre o whatsapp",
     "abrir teamviewer",
+    "abra o teamviewer",
     "abre o teamviewer",
     "abrir aplicativo",
     "abre o aplicativo",
@@ -34,7 +39,8 @@ export default {
     let query = args?.app ? String(args.app).toLowerCase().trim() : "";
     if (!query) {
       query = norm
-        .replace(/^(abrir|abre|executar|iniciar)\s+(o|a|os|as|aplicativo|programa)?\s*/i, "")
+        .replace(/^(abrir|abra|abre|executar|executa|iniciar|inicia)\s+(o|a|os|as|aplicativo|programa)?\s*/i, "")
+        .replace(/^(o|a|os|as)\s+/i, "")
         .trim();
     }
 
@@ -61,6 +67,18 @@ export default {
           target = installed[matchedName];
         }
       }
+    }
+
+    if (!target && query === "whatsapp") {
+      if (ctx.dryRun) {
+        return { status: "ok", reply: "Abriria WhatsApp via protocolo whatsapp:." };
+      }
+      execFile(
+        "powershell.exe",
+        ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Process 'whatsapp:'"],
+        { shell: false, windowsHide: true }
+      );
+      return { status: "ok", reply: "Abrindo WhatsApp." };
     }
 
     if (!target || target === "cmd.exe" || target === "powershell.exe") {

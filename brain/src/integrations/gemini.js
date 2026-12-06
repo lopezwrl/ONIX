@@ -122,10 +122,12 @@ export async function interpretWithGemini({
       ? `Apps instalados no PC (use pluginName="open_app"): ${installedNames.join(", ")}.`
       : "",
     `Navegador padrão: ${systemProfile?.defaultBrowser || "brave"}. Para sites não instalados (como YouTube Music, Gmail, GitHub), use pluginName="open_browser".`,
-    "Responda EXCLUSIVAMENTE com um JSON válido no formato:",
-    '{"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta curta e natural em português>"}',
+    "Responda EXCLUSIVAMENTE com JSON válido (ação única ou lista de até 4 ações para pedidos compostos):",
+    '{"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta curta em português>"}',
+    'Ou composto: {"actions":[{"pluginName":"...","args":{},"reply":"..."}],"reply":"..."}',
     'Para perguntas gerais ou conversa, use pluginName="answer" com args={"text":"..."}.',
-    "Use apenas um plugin existente da lista abaixo. Não inclua markdown.",
+    'Para criar/enviar e-mail: use "email_send" (se tiver destinatário/assunto) ou "open_browser" (site="gmail").',
+    "Use apenas plugins da lista abaixo. Não inclua markdown.",
     `Plugins disponíveis: ${JSON.stringify(pluginCatalog)}`,
   ].join("\n");
 
@@ -237,7 +239,14 @@ export async function interpretWithGemini({
     if (!check.valid) {
       return { status: "denied", reply: `Ação do Gemini bloqueada pelo schema: ${check.reason}` };
     }
-    return { status: "ok", action: check.action, plugin: check.plugin };
+    return {
+      status: "ok",
+      action: check.action,
+      plugin: check.plugin,
+      isMulti: Boolean(check.isMulti),
+      actions: check.actions || null,
+      reply: check.reply || check.action?.reply || "",
+    };
   } catch (err) {
     console.error("[gemini] network/fetch error:", err);
     return {

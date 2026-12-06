@@ -8,6 +8,10 @@ export default {
   description: "Controla reprodução de mídia no PC (pausar, continuar, próxima, anterior).",
   phrases: [
     "pausar musica",
+    "pause a musica",
+    "pausa a musica",
+    "pausa",
+    "pause",
     "continuar musica",
     "dar play",
     "proxima musica",

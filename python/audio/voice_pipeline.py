@@ -59,6 +59,16 @@ def build_time_greeting(owner_name: str = "Loreny", hour: int | None = None) -> 
     return f"{period}, {owner_name}!"
 
 
+def build_empathetic_checkin(owner_name: str = "Loreny", idx: int = 0) -> str:
+    """Return a warm, empathetic check-in phrase when the user has been quiet."""
+    phrases = [
+        f"Oi {owner_name}, está tudo bem por aí? Notei que você ficou quietinha, precisa de alguma ajuda?",
+        f"{owner_name}, se precisar de qualquer coisa por aqui — abrir um projeto, tocar uma música ou conversar — estou atento.",
+        f"Tudo tranquilo por aí, {owner_name}? Se quiser ajuda com alguma tarefa ou só bater um papo, pode falar comigo.",
+    ]
+    return phrases[idx % len(phrases)]
+
+
 def play_listening_chime(sample_rate: int = 22050) -> None:
     """Play a loud, clear harmonic two-tone 'plim' confirming listening started."""
     try:
@@ -113,6 +123,7 @@ class VoicePipeline:
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
         self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 2.4))
         self.stay_attentive_after_wake = bool(stt_cfg.get("stay_attentive_after_wake", True))
+        self.idle_checkin_sec = float(stt_cfg.get("idle_checkin_sec", 180.0))
         self.owner_name = str(config.get("profile", {}).get("owner_name", "Loreny"))
         self.barge_in_enabled = bool(stt_cfg.get("barge_in_enabled", True))
         self.emergency_phrase = normalize_pt(str(stt_cfg.get("emergency_phrase", "silêncio total")))
@@ -132,6 +143,9 @@ class VoicePipeline:
         self._barge_in_hits = 0
         self._barge_in_triggered = threading.Event()
         self._speaking_out_level = 0.0
+        self._last_user_activity_at = time.monotonic()
+        self._idle_checkin_sent = False
+        self._checkin_idx = 0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -352,6 +366,9 @@ class VoicePipeline:
             self.on_state(OrbState.SLEEPING)
             return
 
+        self._last_user_activity_at = time.monotonic()
+        self._idle_checkin_sent = False
+
         self.on_state(OrbState.THINKING)
         self._maybe_save_raw_audio(audio)
 
@@ -451,6 +468,8 @@ class VoicePipeline:
             self.on_quit_app()
 
     def _activate_listening(self, include_preroll: bool) -> None:
+        self._last_user_activity_at = time.monotonic()
+        self._idle_checkin_sent = False
         if self.stay_attentive_after_wake:
             self._continuous_mode.set()
         self.on_state(OrbState.LISTENING)
@@ -485,9 +504,26 @@ class VoicePipeline:
                 now = time.monotonic()
                 if now - last_health_recover >= 3.0:
                     last_health_recover = now
-                    self.mic.ensure_alive()
+                    self.mic_monitor.ensure_alive()
                     if not self.brain.is_connected:
                         self.brain.connect(timeout=1.5)
+                if (
+                    self.idle_checkin_sec > 0
+                    and not self.mic_monitor.is_paused
+                    and not self._idle_checkin_sent
+                    and (now - self._last_user_activity_at) >= self.idle_checkin_sec
+                ):
+                    self._idle_checkin_sent = True
+                    msg = build_empathetic_checkin(self.owner_name, self._checkin_idx)
+                    self._checkin_idx += 1
+                    play_listening_chime()
+                    if self.stay_attentive_after_wake:
+                        self._continuous_mode.set()
+                    self._speak(
+                        msg,
+                        final_state=OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING,
+                    )
+                    self._last_user_activity_at = time.monotonic()
                 if now - last_notif_poll >= 1.5 and self.brain.is_connected:
                     last_notif_poll = now
                     resp = self.brain.request({"type": "poll_notifications"}, timeout=1.5)

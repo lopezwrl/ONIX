@@ -146,3 +146,12 @@ def test_time_greeting_and_tts_stop() -> None:
     tts = PiperTTS(model_path="models/piper/missing.onnx")
     tts.stop()
     assert tts._abort_event.is_set() is True
+
+
+def test_empathetic_checkin_phrases() -> None:
+    from python.audio.voice_pipeline import build_empathetic_checkin
+
+    msg0 = build_empathetic_checkin("Loreny", 0)
+    msg1 = build_empathetic_checkin("Loreny", 1)
+    assert "Loreny" in msg0 and "ajuda" in msg0.lower()
+    assert "Loreny" in msg1 and msg0 != msg1

@@ -146,7 +146,7 @@ export async function interpretWithGemini({
         "x-goog-api-key": apiKey,
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(8500),
     });
   };
 
@@ -157,23 +157,30 @@ export async function interpretWithGemini({
     if (configured && configured !== "auto") {
       initialList.push(configured);
     } else {
-      initialList.push("gemini-flash-latest", "gemini-flash-lite-latest");
+      initialList.push("gemini-flash-lite-latest", "gemini-flash-latest");
     }
 
     const tried = new Set();
     let res = null;
     let activeModel = initialList[0];
+    let lastNetworkErr = null;
 
     const tryModel = async (targetModel) => {
       if (!targetModel || tried.has(targetModel)) return null;
       tried.add(targetModel);
       activeModel = targetModel;
-      let r = await callGenerate(targetModel, true);
-      if (r.status === 400) {
-        const plain = await callGenerate(targetModel, false);
-        if (plain.ok) r = plain;
+      try {
+        let r = await callGenerate(targetModel, true);
+        if (r.status === 400) {
+          const plain = await callGenerate(targetModel, false);
+          if (plain.ok) r = plain;
+        }
+        return r;
+      } catch (err) {
+        lastNetworkErr = err;
+        console.error(`[gemini] timeout/fetch error (${targetModel}):`, err?.message || err);
+        return null;
       }
-      return r;
     };
 
     for (const m of initialList) {
@@ -201,6 +208,10 @@ export async function interpretWithGemini({
           break;
         }
       }
+    }
+
+    if (!res) {
+      throw lastNetworkErr || new Error("Sem conexão com o Gemini");
     }
 
     if (!res || !res.ok) {

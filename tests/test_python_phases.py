@@ -134,3 +134,15 @@ def test_whisper_agc_normalization() -> None:
 
     w = WhisperEngine(model_size="base", download_root="models/whisper")
     assert w.is_ready is False
+
+
+def test_time_greeting_and_tts_stop() -> None:
+    from python.audio.voice_pipeline import build_time_greeting
+
+    assert build_time_greeting("Loreny", hour=9) == "Bom dia, Loreny!"
+    assert build_time_greeting("Loreny", hour=14) == "Boa tarde, Loreny!"
+    assert build_time_greeting("Loreny", hour=20) == "Boa noite, Loreny!"
+
+    tts = PiperTTS(model_path="models/piper/missing.onnx")
+    tts.stop()
+    assert tts._abort_event.is_set() is True

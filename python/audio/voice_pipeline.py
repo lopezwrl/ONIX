@@ -47,6 +47,18 @@ FAST_VOSK_PHRASES = (
 logger = logging.getLogger("assistente.voice")
 
 
+def build_time_greeting(owner_name: str = "Loreny", hour: int | None = None) -> str:
+    """Return 'Bom dia/Boa tarde/Boa noite, <owner>!' based on local hour."""
+    h = datetime.now().hour if hour is None else hour
+    if 5 <= h < 12:
+        period = "Bom dia"
+    elif 12 <= h < 18:
+        period = "Boa tarde"
+    else:
+        period = "Boa noite"
+    return f"{period}, {owner_name}!"
+
+
 def play_listening_chime(sample_rate: int = 22050) -> None:
     """Play a loud, clear harmonic two-tone 'plim' confirming listening started."""
     try:
@@ -101,6 +113,8 @@ class VoicePipeline:
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
         self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 2.4))
         self.stay_attentive_after_wake = bool(stt_cfg.get("stay_attentive_after_wake", True))
+        self.owner_name = str(config.get("profile", {}).get("owner_name", "Loreny"))
+        self.barge_in_enabled = bool(stt_cfg.get("barge_in_enabled", True))
         self.emergency_phrase = normalize_pt(str(stt_cfg.get("emergency_phrase", "silêncio total")))
 
         priv_cfg = config.get("privacy", {})
@@ -115,6 +129,9 @@ class VoicePipeline:
         self._manual_trigger = threading.Event()
         self._continuous_mode = threading.Event()
         self._is_speaking = threading.Event()
+        self._barge_in_hits = 0
+        self._barge_in_triggered = threading.Event()
+        self._speaking_out_level = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -156,6 +173,27 @@ class VoicePipeline:
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
         if self._is_speaking.is_set():
+            if self.barge_in_enabled and not self._barge_in_triggered.is_set():
+                mic_lvl = compute_normalized_rms(chunk, noise_floor=0.004, gain=10.0)
+                # Require sustained speech clearly louder than speaker playback to avoid self-echo
+                threshold = max(0.30, self._speaking_out_level * 1.45 + 0.14)
+                if mic_lvl > threshold:
+                    self._barge_in_hits += 1
+                    if self._barge_in_hits >= 3:
+                        logger.info("[BARGE_IN] Usuário falou por cima (mic=%.2f, out=%.2f)", mic_lvl, self._speaking_out_level)
+                        self._barge_in_triggered.set()
+                        self.tts.stop()
+                        try:
+                            self._queue.put_nowait(chunk)
+                        except queue.Full:
+                            pass
+                else:
+                    self._barge_in_hits = 0
+            elif self._barge_in_triggered.is_set():
+                try:
+                    self._queue.put_nowait(chunk)
+                except queue.Full:
+                    pass
             return
         try:
             self._queue.put_nowait(chunk)
@@ -264,26 +302,44 @@ class VoicePipeline:
             wf.setframerate(int(self.config.get("audio", {}).get("sample_rate", 16000)))
             wf.writeframes(pcm.tobytes())
 
-    def _speak(self, text: str, final_state: OrbState = OrbState.SLEEPING) -> None:
+    def _speak(self, text: str, final_state: OrbState = OrbState.SLEEPING) -> bool:
         if not text:
             self.on_state(final_state)
-            return
+            return False
         logger.info("[SPEAK] %s", text)
+        self._barge_in_hits = 0
+        self._barge_in_triggered.clear()
+        self._speaking_out_level = 0.0
         self._is_speaking.set()
+        interrupted = False
         try:
             if self.tts.is_ready:
                 self.on_state(OrbState.SPEAKING)
-                self.tts.speak(text, on_level=self.on_speaking_level)
+
+                def _track_level(lvl: float) -> None:
+                    self._speaking_out_level = lvl
+                    self.on_speaking_level(lvl)
+
+                completed = self.tts.speak(text, on_level=_track_level)
+                interrupted = not completed and self._barge_in_triggered.is_set()
         except Exception as exc:
             logger.exception("[TTS_ERROR] %s", exc)
         finally:
-            time.sleep(0.15)
-            self._drain_queue()
-            self._preroll.clear()
-            self.vosk.reset_wake()
-            self._is_speaking.clear()
-            self.on_speaking_level(0.0)
-            self.on_state(final_state)
+            self._speaking_out_level = 0.0
+            if interrupted:
+                self._is_speaking.clear()
+                self._barge_in_triggered.clear()
+                self.on_speaking_level(0.0)
+                self.on_state(OrbState.LISTENING)
+            else:
+                time.sleep(0.15)
+                self._drain_queue()
+                self._preroll.clear()
+                self.vosk.reset_wake()
+                self._is_speaking.clear()
+                self.on_speaking_level(0.0)
+                self.on_state(final_state)
+        return interrupted
 
     def _handle_command(self, text: str, confidence: float, audio: np.ndarray) -> None:
         logger.info("[HEARD] text=%r conf=%.2f samples=%d", text, confidence, audio.size)
@@ -405,6 +461,7 @@ class VoicePipeline:
             self._drain_queue()
         finally:
             self._is_speaking.clear()
+        self._speak(build_time_greeting(self.owner_name), final_state=OrbState.LISTENING)
         preroll = list(self._preroll) if include_preroll else []
         text, conf, audio = self._listen_utterance(
             timeout_sec=self.listen_timeout_sec,

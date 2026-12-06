@@ -29,6 +29,11 @@ class PiperTTS:
         self.length_scale = float(length_scale)
         self._voice: Any = None
         self._lock = threading.Lock()
+        self._abort_event = threading.Event()
+
+    def stop(self) -> None:
+        """Immediately abort ongoing TTS playback (barge-in)."""
+        self._abort_event.set()
 
     @property
     def is_ready(self) -> bool:
@@ -77,6 +82,7 @@ class PiperTTS:
             return False
 
         with self._lock:
+            self._abort_event.clear()
             samples, sample_rate = self.synthesize_pcm(clean)
             if samples.size == 0:
                 return False
@@ -87,7 +93,7 @@ class PiperTTS:
             def _play_chunked() -> None:
                 nonlocal pos
                 with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as out:
-                    while pos < samples.size:
+                    while pos < samples.size and not self._abort_event.is_set():
                         chunk = samples[pos : pos + block]
                         pos += block
                         if on_level is not None:
@@ -98,4 +104,4 @@ class PiperTTS:
                     on_level(0.0)
 
             _play_chunked()
-            return True
+            return not self._abort_event.is_set()

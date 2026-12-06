@@ -25,13 +25,19 @@ export default {
   },
   async execute(args, ctx) {
     const norm = (ctx.transcript || "").toLowerCase();
+    const isList =
+      args?.mode === "list" ||
+      norm.includes("o que eu anotei") ||
+      norm.includes("ler minhas notas") ||
+      norm.includes("minhas notas") ||
+      norm.includes("minhas anotacoes") ||
+      norm.includes("notas sobre");
     const isAdd =
-      args?.mode === "add" ||
-      norm.includes("anotar") ||
-      norm.includes("anota") ||
-      norm.includes("anote") ||
-      norm.includes("nova nota") ||
-      norm.includes("salvar nota");
+      !isList &&
+      (args?.mode === "add" ||
+        /\b(anotar|anota|anote)\b/.test(norm) ||
+        norm.includes("nova nota") ||
+        norm.includes("salvar nota"));
 
     if (isAdd) {
       const content =

@@ -106,7 +106,14 @@ def refresh_access_token(vault: SecretVault) -> str | None:
     return None
 
 
-def _load_client_credentials(vault: SecretVault, json_path: str | None) -> tuple[str, str]:
+def _load_client_credentials(vault: SecretVault, json_path: str | None, auto_find: bool = False) -> tuple[str, str]:
+    if auto_find and not json_path:
+        downloads = Path.home() / "Downloads"
+        matches = sorted(downloads.glob("client_secret_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if matches:
+            json_path = str(matches[0])
+            print(f"Usando credencial encontrada em: {json_path}")
+
     if json_path:
         raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
         section = raw.get("installed") or raw.get("web") or raw
@@ -131,10 +138,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Login oficial Google OAuth 2.0 para Gmail e Agenda")
     parser.add_argument("--service", choices=["email", "calendar", "all"], default="all")
     parser.add_argument("--client-json", help="Caminho opcional do arquivo client_secret_*.json baixado do Google Cloud")
+    parser.add_argument("--auto", action="store_true", help="Busca automaticamente client_secret_*.json em Downloads")
     args = parser.parse_args()
 
     vault = SecretVault()
-    client_id, client_secret = _load_client_credentials(vault, args.client_json)
+    client_id, client_secret = _load_client_credentials(vault, args.client_json, auto_find=args.auto)
     verifier, challenge = build_pkce_pair()
     state = secrets.token_hex(16)
     result_box: dict[str, str] = {}

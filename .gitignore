@@ -16,6 +16,7 @@ npm-debug.log*
 *.pem
 *.key
 *secret*
+!scripts/set_secret.py
 *credentials*
 *token*.json
 

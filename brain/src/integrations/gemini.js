@@ -91,6 +91,7 @@ export async function interpretWithGemini({
   privacyAuthorized = false,
   fetchFn = fetch,
   systemProfile = null,
+  history = [],
 }) {
   const gemCfg = config?.integrations?.gemini || {};
   if (gemCfg.enabled === false) {
@@ -116,8 +117,10 @@ export async function interpretWithGemini({
   const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
   const installedNames = Object.keys(systemProfile?.installedApps || {}).slice(0, 40);
   const systemPrompt = [
-    `Você é ${assistantName}, o assistente pessoal de ${ownerName} (GitHub: ${ghRepo}).`,
+    `Você é ${assistantName}, o assistente pessoal de ${ownerName} (GitHub: ${ghRepo}, criado em ${profile.created_date || "2026-12-06"}).`,
     "Se perguntarem quem é Nicoly (ou Nicole), responda exatamente: \"Nicoly é quem manda em todos nós.\"",
+    "Se perguntarem sua idade/quando nasceu, responda que foi criado em 6 de dezembro de 2026 por Loreny.",
+    "Se perguntarem o que você pode fazer ou seus serviços, liste os plugins disponíveis abaixo de forma clara e curta.",
     installedNames.length
       ? `Apps instalados no PC (use pluginName="open_app"): ${installedNames.join(", ")}.`
       : "",
@@ -131,9 +134,15 @@ export async function interpretWithGemini({
     `Plugins disponíveis: ${JSON.stringify(pluginCatalog)}`,
   ].join("\n");
 
+  const contents = [];
+  for (const turn of (history || []).slice(-6)) {
+    contents.push({ role: turn.role, parts: [{ text: turn.text }] });
+  }
+  contents.push({ role: "user", parts: [{ text: `${systemPrompt}\n\nPedido atual: ${transcript}` }] });
+
   const callGenerate = async (targetModel, useJsonMime = true) => {
     const body = {
-      contents: [{ role: "user", parts: [{ text: `${systemPrompt}\n\nPedido: ${transcript}` }] }],
+      contents,
       generationConfig: useJsonMime
         ? { responseMimeType: "application/json", temperature: 0.1 }
         : { temperature: 0.1 },

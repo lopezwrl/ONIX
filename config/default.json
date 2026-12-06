@@ -2,6 +2,7 @@
   "profile": {
     "assistant_name": "Ônix",
     "owner_name": "Loreny",
+    "created_date": "2026-12-06",
     "github_user": "lopezwrl",
     "github_repo": "https://github.com/lopezwrl/ONIX"
   },
@@ -31,6 +32,7 @@
     "whisper_enabled": true,
     "whisper_model": "base",
     "whisper_dir": "models/whisper",
+    "stay_attentive_after_wake": true,
     "listen_timeout_sec": 20.0,
     "silence_end_sec": 1.1,
     "openwakeword_model_path": ""

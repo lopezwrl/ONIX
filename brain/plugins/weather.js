@@ -17,6 +17,9 @@ export default {
   description: "Consulta a previsão do tempo atual sem precisar de chave de API (Open-Meteo).",
   phrases: [
     "como esta o tempo",
+    "qual o clima",
+    "qual e o clima",
+    "clima de hoje",
     "previsao do tempo",
     "qual a temperatura",
     "vai chover hoje",

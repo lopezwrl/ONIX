@@ -38,6 +38,7 @@ export class CommandRouter {
     this.pendingRequests = new Map();
     this.activeTimers = [];
     this.notifications = [];
+    this.conversationHistory = [];
 
     this.integrationState = new Map([
       ["email", Boolean(config?.integrations?.email?.enabled)],
@@ -191,6 +192,7 @@ export class CommandRouter {
         privacyAuthorized: false,
         fetchFn: this.fetchFn,
         systemProfile: this.systemProfile,
+        history: this.conversationHistory,
       });
       if (gem.status === "ok") {
         if (gem.isMulti && Array.isArray(gem.actions) && gem.actions.length > 1) {
@@ -435,6 +437,13 @@ export class CommandRouter {
         status: res.status || "ok",
         resultText: res.reply || "",
       });
+      if (rawTranscript && res.reply) {
+        this.conversationHistory.push({ role: "user", text: rawTranscript });
+        this.conversationHistory.push({ role: "model", text: res.reply });
+        if (this.conversationHistory.length > 10) {
+          this.conversationHistory = this.conversationHistory.slice(-10);
+        }
+      }
       return {
         id,
         status: res.status || "ok",

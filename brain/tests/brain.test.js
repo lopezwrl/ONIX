@@ -329,6 +329,26 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(wxRes.status, "ok");
     assert.match(wxRes.reply, /25 graus/);
 
+    // Age, capabilities list, and conversation memory
+    const ageRes = await router.handleMessage({
+      id: "1t",
+      type: "command",
+      text: "quantos anos você tem",
+      speakerVerified: true,
+    });
+    assert.equal(ageRes.status, "ok");
+    assert.match(ageRes.reply, /2026|criado/i);
+
+    const capRes = await router.handleMessage({
+      id: "1u",
+      type: "command",
+      text: "o que você pode fazer",
+      speakerVerified: true,
+    });
+    assert.equal(capRes.status, "ok");
+    assert.match(capRes.reply, /WhatsApp/);
+    assert.ok(router.conversationHistory.length >= 2);
+
     const emailRes = await router.handleMessage({
       id: "1b",
       type: "command",

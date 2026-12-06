@@ -100,6 +100,7 @@ class VoicePipeline:
         stt_cfg = config.get("stt", {})
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
         self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 2.4))
+        self.stay_attentive_after_wake = bool(stt_cfg.get("stay_attentive_after_wake", True))
         self.emergency_phrase = normalize_pt(str(stt_cfg.get("emergency_phrase", "silêncio total")))
 
         priv_cfg = config.get("privacy", {})
@@ -394,6 +395,8 @@ class VoicePipeline:
             self.on_quit_app()
 
     def _activate_listening(self, include_preroll: bool) -> None:
+        if self.stay_attentive_after_wake:
+            self._continuous_mode.set()
         self.on_state(OrbState.LISTENING)
         self._is_speaking.set()
         try:

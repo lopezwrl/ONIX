@@ -30,7 +30,12 @@ class WhisperEngine:
         model_size: str = "base",
         download_root: str | Path = "models/whisper",
         language: str = "pt",
-        initial_prompt: str = "Ônix, Loreny, Nicoly, WhatsApp, Gmail, GitHub, YouTube, Brave, terminal, agenda, lembrete.",
+        initial_prompt: str = (
+            "Conversa em português do Brasil com o assistente Ônix. "
+            "Exemplos: qual a sua idade, o que você pode fazer, qual o clima de hoje, "
+            "que horas são, abrir WhatsApp, Gmail, GitHub, YouTube Music, Brave, TeamViewer, "
+            "anotar nota, marcar timer, descansar."
+        ),
     ) -> None:
         self.model_size = model_size
         self.download_root = Path(download_root)
@@ -69,6 +74,8 @@ class WhisperEngine:
             language=self.language,
             initial_prompt=self.initial_prompt,
             beam_size=1,
+            temperature=0.0,
+            no_speech_threshold=0.55,
             without_timestamps=True,
             vad_filter=False,
             condition_on_previous_text=False,

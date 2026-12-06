@@ -332,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             request_pin=pin_bridge.request_pin,
         )
         orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
+        orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
         pipeline.start()
 
     hotkey_combo = str(config.get("ui", {}).get("emergency_hotkey", "Ctrl+Alt+Shift+K"))

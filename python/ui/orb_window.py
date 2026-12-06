@@ -89,6 +89,7 @@ class FloatingOrbWindow(QWidget):
     speaking_level_requested = pyqtSignal(float)
     pause_requested = pyqtSignal()
     manual_trigger_requested = pyqtSignal()
+    voice_lock_toggled = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -108,15 +109,20 @@ class FloatingOrbWindow(QWidget):
         self.pause_requested.connect(self._pause_from_signal)
 
         ui_cfg = config.get("ui", {})
-        self.orb_size: int = int(ui_cfg.get("size_px", 82))
+        self.orb_size: int = int(ui_cfg.get("size_px", 56))
         self.margin_px: int = int(ui_cfg.get("margin_px", 24))
         self.corner: str = str(ui_cfg.get("corner", "bottom-right"))
         self.max_fps: int = max(1, min(30, int(ui_cfg.get("max_fps", 30))))
         self.draggable: bool = bool(ui_cfg.get("draggable", True))
+        self._enforce_voiceprint: bool = bool(
+            config.get("voiceprint", {}).get("enforce_verification", False)
+        )
 
         # Box normalized with auto-fit headroom (~0.415 * size) so expanded particles never clip
-        self.canvas_size: int = int(self.orb_size * 1.95)
+        self.canvas_size: int = int(self.orb_size * 1.90)
         self.setFixedSize(self.canvas_size, self.canvas_size)
+        if self.draggable:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -267,6 +273,11 @@ class FloatingOrbWindow(QWidget):
         sphere_radius = (0.31 * size) * self._render_scale
         dot_scale = _dot_scale_for(size) * 1.35
 
+        # Nearly invisible hit-target inside sphere so transparent background stays easy to click & drag
+        hit_r = max(sphere_radius * 1.15, size * 0.34)
+        painter.setBrush(QColor(8, 12, 20, 16))
+        painter.drawEllipse(QPointF(cx, cy), hit_r, hit_r)
+
         vis = STATE_VISUALS[self._state]
         cos_y = math.cos(self._rot_angle)
         sin_y = math.sin(self._rot_angle)
@@ -327,6 +338,8 @@ class FloatingOrbWindow(QWidget):
             self._press_global = event.globalPosition().toPoint()
             self._drag_origin = self._press_global - self.frameGeometry().topLeft()
             self._was_dragged = False
+            if self.draggable:
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
             self._show_menu(event.globalPosition().toPoint())
@@ -347,6 +360,8 @@ class FloatingOrbWindow(QWidget):
             self._drag_origin = None
             self._press_global = None
             self._was_dragged = False
+            if self.draggable:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
             if not was_dragged:
                 self._show_menu(event.globalPosition().toPoint())
             event.accept()
@@ -365,6 +380,11 @@ class FloatingOrbWindow(QWidget):
         pause_text = "Retomar escuta" if self._is_paused else "Pausar escuta"
         pause_action = menu.addAction(pause_text)
         pause_action.triggered.connect(self.toggle_pause)
+
+        voice_lock_action = menu.addAction("Exigir só minha voz")
+        voice_lock_action.setCheckable(True)
+        voice_lock_action.setChecked(self._enforce_voiceprint)
+        voice_lock_action.toggled.connect(self._toggle_voice_lock)
 
         history_action = menu.addAction("Ver histórico")
         history_action.triggered.connect(self._show_history)
@@ -387,6 +407,10 @@ class FloatingOrbWindow(QWidget):
         quit_action.triggered.connect(self._handle_quit)
 
         menu.exec(global_pos)
+
+    def _toggle_voice_lock(self, enabled: bool) -> None:
+        self._enforce_voiceprint = bool(enabled)
+        self.voice_lock_toggled.emit(self._enforce_voiceprint)
 
     def _show_history(self) -> None:
         if self.brain_client is None:

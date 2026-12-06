@@ -30,19 +30,19 @@ DENY_WORDS = ("nao", "cancelar", "cancela", "negativo", "pare")
 logger = logging.getLogger("assistente.voice")
 
 
-def play_listening_chime(sample_rate: int = 16000) -> None:
-    """Play a gentle two-tone chime confirming the assistant is listening."""
+def play_listening_chime(sample_rate: int = 22050) -> None:
+    """Play a crisp, clearly audible two-tone 'plim' confirming listening started."""
     try:
-        dur1 = int(0.055 * sample_rate)
-        dur2 = int(0.075 * sample_rate)
-        t1 = np.linspace(0.0, 0.055, dur1, endpoint=False, dtype=np.float32)
-        t2 = np.linspace(0.0, 0.075, dur2, endpoint=False, dtype=np.float32)
-        env1 = np.sin(np.pi * t1 / 0.055)
-        env2 = np.sin(np.pi * t2 / 0.075)
-        tone1 = 0.14 * env1 * np.sin(2.0 * np.pi * 660.0 * t1)
-        tone2 = 0.14 * env2 * np.sin(2.0 * np.pi * 880.0 * t2)
+        sr = 22050
+        d1, d2 = 0.085, 0.135
+        t1 = np.linspace(0.0, d1, int(d1 * sr), endpoint=False, dtype=np.float32)
+        t2 = np.linspace(0.0, d2, int(d2 * sr), endpoint=False, dtype=np.float32)
+        env1 = np.exp(-t1 * 18.0) * np.sin(np.pi * np.minimum(1.0, t1 / 0.012) * 0.5)
+        env2 = np.exp(-t2 * 14.0) * np.sin(np.pi * np.minimum(1.0, t2 / 0.012) * 0.5)
+        tone1 = 0.36 * env1 * np.sin(2.0 * np.pi * 880.0 * t1)
+        tone2 = 0.40 * env2 * np.sin(2.0 * np.pi * 1318.5 * t2)
         chime = np.concatenate([tone1, tone2]).astype(np.float32)
-        sd.play(chime, samplerate=sample_rate, blocking=False)
+        sd.play(chime, samplerate=sr, blocking=True)
     except Exception as exc:
         logger.warning("Falha ao tocar chime: %s", exc)
 
@@ -119,6 +119,9 @@ class VoicePipeline:
     def trigger_manual_listen(self) -> None:
         """Manually open the listening window (e.g. double-click on orb)."""
         self._manual_trigger.set()
+
+    def set_enforce_verification(self, enabled: bool) -> None:
+        self.enforce_verification = bool(enabled)
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
         if self._is_speaking.is_set():
@@ -222,16 +225,17 @@ class VoicePipeline:
 
         vr = self.verifier.verify(audio)
         logger.info(
-            "[VOICEPRINT] enrolled=%s verified=%s score=%.3f reason=%s",
+            "[VOICEPRINT] enrolled=%s verified=%s enforce=%s score=%.3f reason=%s",
             vr.enrolled,
             vr.verified,
+            self.enforce_verification,
             vr.score,
             vr.reason,
         )
         speaker_verified = (
             vr.verified
             if (vr.enrolled and self.enforce_verification)
-            else (not self.enforce_verification or not vr.enrolled)
+            else True
         )
 
         resp = self.brain.request(
@@ -301,9 +305,13 @@ class VoicePipeline:
 
     def _activate_listening(self, include_preroll: bool) -> None:
         self.on_state(OrbState.LISTENING)
-        play_listening_chime(int(self.config.get("audio", {}).get("sample_rate", 16000)))
-        time.sleep(0.18)
-        self._drain_queue()
+        self._is_speaking.set()
+        try:
+            play_listening_chime()
+            time.sleep(0.08)
+            self._drain_queue()
+        finally:
+            self._is_speaking.clear()
         preroll = list(self._preroll) if include_preroll else []
         text, conf, audio = self._listen_utterance(
             timeout_sec=self.listen_timeout_sec,

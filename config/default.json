@@ -1,6 +1,6 @@
 {
   "ui": {
-    "size_px": 82,
+    "size_px": 56,
     "margin_px": 24,
     "corner": "bottom-right",
     "max_fps": 30,
@@ -40,7 +40,7 @@
       "computador verificar minha voz agora",
       "computador confirmar identidade do usuário"
     ],
-    "enforce_verification": true
+    "enforce_verification": false
   },
   "privacy": {
     "record_raw_audio": false,

@@ -176,10 +176,10 @@ class VoicePipeline:
             if self.barge_in_enabled and not self._barge_in_triggered.is_set():
                 mic_lvl = compute_normalized_rms(chunk, noise_floor=0.004, gain=10.0)
                 # Require sustained speech clearly louder than speaker playback to avoid self-echo
-                threshold = max(0.30, self._speaking_out_level * 1.45 + 0.14)
+                threshold = max(0.45, self._speaking_out_level * 1.80 + 0.25)
                 if mic_lvl > threshold:
                     self._barge_in_hits += 1
-                    if self._barge_in_hits >= 3:
+                    if self._barge_in_hits >= 8:
                         logger.info("[BARGE_IN] Usuário falou por cima (mic=%.2f, out=%.2f)", mic_lvl, self._speaking_out_level)
                         self._barge_in_triggered.set()
                         self.tts.stop()
@@ -273,7 +273,7 @@ class VoicePipeline:
         vosk_conf = sum(confs) / len(confs) if confs else 0.0
         vosk_norm = normalize_pt(vosk_text)
 
-        if not heard_speech or (voiced_chunks < 3 and not vosk_text):
+        if not heard_speech or (voiced_chunks < 5 and not vosk_text):
             return "", 0.0, audio
 
         # Fast-path (<50ms): if Vosk already nailed a core local command, skip Whisper
@@ -284,8 +284,8 @@ class VoicePipeline:
         if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000:
             self.on_state(OrbState.THINKING)
             w_res = self.whisper.transcribe(audio)
-            if w_res.text:
-                return w_res.text, max(0.75, w_res.confidence), audio
+            if w_res.text and w_res.confidence >= 0.35:
+                return w_res.text, max(0.65, w_res.confidence), audio
 
         return vosk_text, vosk_conf, audio
 

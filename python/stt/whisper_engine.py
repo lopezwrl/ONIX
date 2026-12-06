@@ -30,12 +30,7 @@ class WhisperEngine:
         model_size: str = "base",
         download_root: str | Path = "models/whisper",
         language: str = "pt",
-        initial_prompt: str = (
-            "Conversa em português do Brasil com o assistente Ônix. "
-            "Exemplos: qual a sua idade, o que você pode fazer, qual o clima de hoje, "
-            "que horas são, abrir WhatsApp, Gmail, GitHub, YouTube Music, Brave, TeamViewer, "
-            "anotar nota, marcar timer, descansar."
-        ),
+        initial_prompt: str = "Ônix, Loreny, WhatsApp, TeamViewer, YouTube Music, Brave, Gmail, GitHub.",
     ) -> None:
         self.model_size = model_size
         self.download_root = Path(download_root)
@@ -83,10 +78,15 @@ class WhisperEngine:
         texts: list[str] = []
         probs: list[float] = []
         for seg in segments:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.60:
+                continue
+            avg_lp = float(getattr(seg, "avg_logprob", -0.25))
+            if avg_lp < -1.1:
+                continue
             t = str(seg.text or "").strip()
             if t:
                 texts.append(t)
-                probs.append(float(np.exp(getattr(seg, "avg_logprob", -0.25))))
+                probs.append(float(np.exp(avg_lp)))
 
         full_text = " ".join(texts).strip()
         conf = max(0.0, min(1.0, sum(probs) / len(probs))) if probs else 0.0

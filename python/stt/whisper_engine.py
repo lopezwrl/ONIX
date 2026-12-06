@@ -51,7 +51,7 @@ class WhisperEngine:
                 self.model_size,
                 device="cpu",
                 compute_type="int8",
-                cpu_threads=2,
+                cpu_threads=4,
                 download_root=str(self.download_root),
             )
             return True
@@ -68,9 +68,9 @@ class WhisperEngine:
             norm_audio,
             language=self.language,
             initial_prompt=self.initial_prompt,
-            beam_size=2,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
+            beam_size=1,
+            without_timestamps=True,
+            vad_filter=False,
             condition_on_previous_text=False,
         )
         texts: list[str] = []

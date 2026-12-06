@@ -31,8 +31,8 @@
     "whisper_enabled": true,
     "whisper_model": "base",
     "whisper_dir": "models/whisper",
-    "listen_timeout_sec": 25.0,
-    "silence_end_sec": 2.4,
+    "listen_timeout_sec": 20.0,
+    "silence_end_sec": 1.1,
     "openwakeword_model_path": ""
   },
   "tts": {

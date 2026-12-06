@@ -27,6 +27,22 @@ from python.voiceprint.speaker_id import SpeakerVerifier
 
 CONFIRM_WORDS = ("sim", "confirmo", "confirmar", "pode", "positivo", "autorizo", "ok")
 DENY_WORDS = ("nao", "cancelar", "cancela", "negativo", "pare")
+FAST_VOSK_PHRASES = (
+    "que horas sao",
+    "que dia e hoje",
+    "fique atento",
+    "modo atento",
+    "descansar",
+    "parar de escutar",
+    "pausa",
+    "pausar musica",
+    "proxima musica",
+    "aumentar volume",
+    "abaixar volume",
+    "mutar som",
+    "por hoje e so",
+    "silencio total",
+)
 
 logger = logging.getLogger("assistente.voice")
 
@@ -206,16 +222,22 @@ class VoicePipeline:
             confs.append(final_res.confidence)
 
         audio = np.concatenate(buffers) if buffers else np.zeros(0, dtype=np.float32)
+        vosk_text = " ".join(s.strip() for s in segments if s.strip()).strip()
+        vosk_conf = sum(confs) / len(confs) if confs else 0.0
+        vosk_norm = normalize_pt(vosk_text)
+
+        # Fast-path (<50ms): if Vosk already nailed a core local command, skip Whisper
+        if vosk_text and vosk_conf >= 0.82 and any(p in vosk_norm for p in FAST_VOSK_PHRASES):
+            return vosk_text, vosk_conf, audio
 
         # Prefer high-accuracy offline faster-whisper when loaded (understands WhatsApp, Gmail, normal voice)
         if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000 and heard_speech:
+            self.on_state(OrbState.THINKING)
             w_res = self.whisper.transcribe(audio)
             if w_res.text:
                 return w_res.text, max(0.75, w_res.confidence), audio
 
-        full_text = " ".join(s.strip() for s in segments if s.strip()).strip()
-        avg_conf = sum(confs) / len(confs) if confs else 0.0
-        return full_text, avg_conf, audio
+        return vosk_text, vosk_conf, audio
 
     def _maybe_save_raw_audio(self, audio: np.ndarray) -> None:
         if not self.record_raw_audio or audio.size == 0:

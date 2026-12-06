@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+python/.venv/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Secrets & environment
+.env
+.env.*
+*.pem
+*.key
+*secret*
+*credentials*
+*token*.json
+
+# Models & runtime data (large / private / encrypted)
+models/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.onnx
+*.bin
+*.wav
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

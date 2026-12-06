@@ -1,0 +1,26 @@
+{
+  "ui": {
+    "size_px": 72,
+    "margin_px": 24,
+    "corner": "bottom-right",
+    "max_fps": 30,
+    "draggable": true,
+    "emergency_hotkey": "Ctrl+Alt+Shift+K"
+  },
+  "audio": {
+    "sample_rate": 16000,
+    "block_size": 512,
+    "rms_smoothing": 0.25,
+    "rms_gain": 8.0,
+    "noise_floor": 0.005,
+    "device": null
+  },
+  "privacy": {
+    "record_raw_audio": false,
+    "history_retention_days": 30
+  },
+  "bridge": {
+    "host": "127.0.0.1",
+    "port": 8765
+  }
+}

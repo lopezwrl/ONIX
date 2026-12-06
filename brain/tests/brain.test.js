@@ -374,6 +374,94 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     });
     assert.equal(termConfirm.status, "ok");
 
+    // PC window controls, sleep, health, temp cleanup, and recycle bin
+    const closeTabRes = await router.handleMessage({
+      id: "pc1",
+      type: "command",
+      text: "fechar aba",
+      speakerVerified: true,
+    });
+    assert.equal(closeTabRes.status, "ok");
+
+    const closeAllRes = await router.handleMessage({
+      id: "pc2",
+      type: "command",
+      text: "fechar todas as abas",
+      speakerVerified: true,
+    });
+    assert.equal(closeAllRes.status, "ok");
+
+    const sleepReq = await router.handleMessage({
+      id: "pc3",
+      type: "command",
+      text: "colocar computador para descansar",
+      speakerVerified: true,
+    });
+    assert.equal(sleepReq.status, "needs_confirmation");
+    const sleepConfirm = await router.handleMessage({
+      id: "pc4",
+      type: "confirm",
+      requestId: sleepReq.requestId,
+      confirmed: true,
+    });
+    assert.equal(sleepConfirm.status, "needs_pin");
+    const sleepPin = await router.handleMessage({
+      id: "pc5",
+      type: "pin_verify",
+      requestId: sleepConfirm.requestId,
+      confirmed: true,
+      pinOk: true,
+      challengeAnswer: sleepConfirm.challengePhrase,
+    });
+    assert.equal(sleepPin.status, "ok");
+
+    const healthRes = await router.handleMessage({
+      id: "pc6",
+      type: "command",
+      text: "saúde do computador",
+      speakerVerified: true,
+    });
+    assert.equal(healthRes.status, "ok");
+
+    const cleanReq = await router.handleMessage({
+      id: "pc7",
+      type: "command",
+      text: "limpar computador",
+      speakerVerified: true,
+    });
+    assert.equal(cleanReq.status, "needs_confirmation");
+    const cleanConfirm = await router.handleMessage({
+      id: "pc8",
+      type: "confirm",
+      requestId: cleanReq.requestId,
+      confirmed: true,
+    });
+    assert.equal(cleanConfirm.status, "ok");
+
+    const binReq = await router.handleMessage({
+      id: "pc9",
+      type: "command",
+      text: "limpar a lixeira",
+      speakerVerified: true,
+    });
+    assert.equal(binReq.status, "needs_confirmation");
+    const binConfirm = await router.handleMessage({
+      id: "pc10",
+      type: "confirm",
+      requestId: binReq.requestId,
+      confirmed: true,
+    });
+    assert.equal(binConfirm.status, "needs_pin");
+    const binPin = await router.handleMessage({
+      id: "pc11",
+      type: "pin_verify",
+      requestId: binConfirm.requestId,
+      confirmed: true,
+      pinOk: true,
+      challengeAnswer: binConfirm.challengePhrase,
+    });
+    assert.equal(binPin.status, "ok");
+
     const powerReq = await router.handleMessage({
       id: "4",
       type: "command",

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import os from "node:os";
 import { fixPhoneticStt, matchPluginByPhrase } from "./plugins_loader.js";
 import { interpretWithGemini } from "./integrations/gemini.js";
 import { interpretWithLocalLLM } from "./integrations/local_llm.js";
@@ -39,6 +40,7 @@ export class CommandRouter {
     this.activeTimers = [];
     this.notifications = [];
     this.conversationHistory = [];
+    this._lastHealthAlertAt = 0;
 
     this.integrationState = new Map([
       ["email", Boolean(config?.integrations?.email?.enabled)],
@@ -85,6 +87,7 @@ export class CommandRouter {
     }
 
     if (type === "poll_notifications") {
+      this._checkProactiveHealth();
       const alerts = this.notifications.splice(0, this.notifications.length);
       return { id, status: "ok", notifications: alerts };
     }
@@ -482,5 +485,18 @@ export class CommandRouter {
     if (!this.activeTimers.length) return null;
     const nextDue = Math.min(...this.activeTimers.map((t) => t.dueAt));
     return Math.max(0, Math.ceil((nextDue - Date.now()) / 1000));
+  }
+
+  _checkProactiveHealth(nowMs = Date.now()) {
+    if (this.dryRun) return;
+    // Check at most once every 15 minutes so it never spams the user
+    if (nowMs - this._lastHealthAlertAt < 900000) return;
+    const freeMb = Math.round(os.freemem() / 1048576);
+    if (freeMb > 0 && freeMb < 350) {
+      this._lastHealthAlertAt = nowMs;
+      this.notifications.push(
+        `Loreny, a memória livre está baixa, com ${freeMb} megabytes. Quer que eu feche alguma aba ou limpe arquivos temporários?`
+      );
+    }
   }
 }

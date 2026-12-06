@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 
 const ALLOWLISTED_SITES = {
+  "youtube music": "https://music.youtube.com",
   youtube: "https://www.youtube.com",
   github: "https://github.com",
   gmail: "https://mail.google.com",
@@ -11,16 +12,16 @@ const ALLOWLISTED_SITES = {
 
 export default {
   name: "open_browser",
-  description: "Abre sites permitidos ou faz pesquisa no Google no navegador padrão (ex.: Brave).",
+  description: "Abre sites permitidos (YouTube Music, YouTube, Gmail, GitHub) ou pesquisa no Google pelo Brave.",
   phrases: [
     "abrir navegador",
     "abrir brave",
     "abrir google",
+    "abrir youtube music",
     "abrir youtube",
     "abrir github",
     "abrir gmail",
     "abrir outlook",
-    "abrir whatsapp",
     "pesquisar no google",
     "buscar no google",
   ],

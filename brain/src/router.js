@@ -183,6 +183,7 @@ export class CommandRouter {
         egressLogger: this.egressLogger,
         privacyAuthorized: false,
         fetchFn: this.fetchFn,
+        systemProfile: this.systemProfile,
       });
       if (gem.status === "ok") {
         return this._dispatchPlugin({

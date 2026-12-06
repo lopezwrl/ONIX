@@ -90,6 +90,7 @@ export async function interpretWithGemini({
   apiKey = process.env.GEMINI_API_KEY,
   privacyAuthorized = false,
   fetchFn = fetch,
+  systemProfile = null,
 }) {
   const gemCfg = config?.integrations?.gemini || {};
   if (gemCfg.enabled === false) {
@@ -113,9 +114,14 @@ export async function interpretWithGemini({
   const assistantName = profile.assistant_name || config?.stt?.assistant_name || "Ônix";
   const ownerName = profile.owner_name || "Loreny";
   const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
+  const installedNames = Object.keys(systemProfile?.installedApps || {}).slice(0, 40);
   const systemPrompt = [
     `Você é ${assistantName}, o assistente pessoal de ${ownerName} (GitHub: ${ghRepo}).`,
     "Se perguntarem quem é Nicoly (ou Nicole), responda exatamente: \"Nicoly é quem manda em todos nós.\"",
+    installedNames.length
+      ? `Apps instalados no PC (use pluginName="open_app"): ${installedNames.join(", ")}.`
+      : "",
+    `Navegador padrão: ${systemProfile?.defaultBrowser || "brave"}. Para sites não instalados (como YouTube Music, Gmail, GitHub), use pluginName="open_browser".`,
     "Responda EXCLUSIVAMENTE com um JSON válido no formato:",
     '{"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta curta e natural em português>"}',
     'Para perguntas gerais ou conversa, use pluginName="answer" com args={"text":"..."}.',

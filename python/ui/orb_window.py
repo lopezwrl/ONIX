@@ -90,6 +90,7 @@ class FloatingOrbWindow(QWidget):
     pause_requested = pyqtSignal()
     manual_trigger_requested = pyqtSignal()
     voice_lock_toggled = pyqtSignal(bool)
+    continuous_mode_toggled = pyqtSignal(bool)
     quit_requested = pyqtSignal()
 
     def __init__(
@@ -136,6 +137,7 @@ class FloatingOrbWindow(QWidget):
         self._state: OrbState = OrbState.SLEEPING
         self._speaking_level: float = 0.0
         self._is_paused: bool = False
+        self._continuous_mode: bool = False
         self._hide_when_sleeping: bool = bool(ui_cfg.get("hide_when_sleeping", False))
         self._phase: float = 0.0
         self._rot_angle: float = 0.0
@@ -437,6 +439,11 @@ class FloatingOrbWindow(QWidget):
 
         # 3. Alteração
         alter_menu = menu.addMenu("Alteração")
+        continuous_action = alter_menu.addAction("Modo atento (sem wake word)")
+        continuous_action.setCheckable(True)
+        continuous_action.setChecked(self._continuous_mode)
+        continuous_action.toggled.connect(self._toggle_continuous_mode)
+
         voice_lock_action = alter_menu.addAction("Exigir só minha voz")
         voice_lock_action.setCheckable(True)
         voice_lock_action.setChecked(self._enforce_voiceprint)
@@ -461,6 +468,10 @@ class FloatingOrbWindow(QWidget):
     def _toggle_voice_lock(self, enabled: bool) -> None:
         self._enforce_voiceprint = bool(enabled)
         self.voice_lock_toggled.emit(self._enforce_voiceprint)
+
+    def _toggle_continuous_mode(self, enabled: bool) -> None:
+        self._continuous_mode = bool(enabled)
+        self.continuous_mode_toggled.emit(self._continuous_mode)
 
     def _toggle_hide_when_sleeping(self, enabled: bool) -> None:
         self._hide_when_sleeping = bool(enabled)

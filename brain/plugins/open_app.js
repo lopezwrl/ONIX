@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 
 export default {
   name: "open_app",
-  description: "Abre um aplicativo da allowlist local.",
+  description: "Abre um aplicativo instalado no PC (ex.: TeamViewer, WhatsApp, Bloco de Notas, Calculadora).",
   phrases: [
     "abrir bloco de notas",
     "abre bloco de notas",
@@ -11,39 +11,71 @@ export default {
     "abre calculadora",
     "abrir explorador",
     "abre explorador",
+    "abrir whatsapp",
+    "abre o whatsapp",
+    "abrir teamviewer",
+    "abre o teamviewer",
+    "abrir aplicativo",
+    "abre o aplicativo",
   ],
   risk: "low",
   parametersSchema: {
     type: "object",
     additionalProperties: false,
     properties: {
-      app: { type: "string", minLength: 1, maxLength: 64 },
+      app: { type: "string", minLength: 1, maxLength: 80 },
     },
   },
   async execute(args, ctx) {
     const allowlist = ctx.config?.security?.allowlisted_apps || {};
-    const norm = (ctx.matchedPhrase || ctx.transcript || "").toLowerCase();
-    let appKey = args?.app ? String(args.app).toLowerCase() : "";
+    const installed = ctx.systemProfile?.installedApps || {};
+    const norm = (ctx.transcript || "").toLowerCase();
 
-    if (!appKey) {
-      for (const key of Object.keys(allowlist)) {
-        if (norm.includes(key)) {
-          appKey = key;
-          break;
+    let query = args?.app ? String(args.app).toLowerCase().trim() : "";
+    if (!query) {
+      query = norm
+        .replace(/^(abrir|abre|executar|iniciar)\s+(o|a|os|as|aplicativo|programa)?\s*/i, "")
+        .trim();
+    }
+
+    // Never launch raw shells via open_app (open_terminal handles shells with medium risk)
+    if (query === "cmd" || query === "terminal" || query === "powershell") {
+      return { status: "denied", reply: "Use o comando abrir terminal para abrir o console." };
+    }
+
+    // 1. Check static config allowlist
+    let target = allowlist[query];
+    let matchedName = query;
+
+    // 2. Check scanned installed Windows apps (exact or partial match on Start Menu / Store apps)
+    if (!target && query) {
+      if (installed[query]) {
+        target = installed[query];
+      } else {
+        const candidates = Object.keys(installed).filter(
+          (k) => k === query || k.startsWith(`${query} `) || k.includes(query)
+        );
+        candidates.sort((a, b) => a.length - b.length);
+        if (candidates.length > 0) {
+          matchedName = candidates[0];
+          target = installed[matchedName];
         }
       }
     }
 
-    const executable = allowlist[appKey];
-    if (!executable || executable === "cmd.exe" || executable === "powershell.exe") {
-      return { status: "denied", reply: "Aplicativo não permitido na allowlist." };
+    if (!target || target === "cmd.exe" || target === "powershell.exe") {
+      return { status: "error", reply: `Não encontrei o aplicativo ${query || "pedido"} instalado no PC.` };
     }
 
     if (ctx.dryRun) {
-      return { status: "ok", reply: `Abriria ${appKey} (${executable}).` };
+      return { status: "ok", reply: `Abriria ${matchedName} (${target}).` };
     }
 
-    execFile(executable, [], { shell: false, windowsHide: false }, () => {});
-    return { status: "ok", reply: `Abrindo ${appKey}.` };
+    if (target.startsWith("shell:AppsFolder\\") || target.endsWith(".lnk")) {
+      execFile("explorer.exe", [target], { shell: false }, () => {});
+    } else {
+      execFile(target, [], { shell: false, windowsHide: false }, () => {});
+    }
+    return { status: "ok", reply: `Abrindo ${matchedName}.` };
   },
 };

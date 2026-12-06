@@ -96,6 +96,7 @@ class VoicePipeline:
         self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=160)
         self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=65)
         self._manual_trigger = threading.Event()
+        self._continuous_mode = threading.Event()
         self._is_speaking = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -127,6 +128,14 @@ class VoicePipeline:
 
     def set_enforce_verification(self, enabled: bool) -> None:
         self.enforce_verification = bool(enabled)
+
+    def set_continuous_mode(self, enabled: bool) -> None:
+        if enabled:
+            self._continuous_mode.set()
+            self.on_state(OrbState.LISTENING)
+        else:
+            self._continuous_mode.clear()
+            self.on_state(OrbState.SLEEPING)
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
         if self._is_speaking.is_set():
@@ -332,10 +341,23 @@ class VoicePipeline:
             self._speak(reply or "Estou offline no momento.", final_state=OrbState.OFFLINE)
             return
         if status in ("error", "denied"):
-            self._speak(reply or "Ação não autorizada.", final_state=OrbState.ERROR)
+            next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
+            self._speak(reply or "Ação não autorizada.", final_state=OrbState.ERROR if not self._continuous_mode.is_set() else next_st)
             return
-        self._speak(reply, final_state=OrbState.SLEEPING)
-        if resp.get("controlAction") == "quit_app" and self.on_quit_app is not None:
+
+        ctrl = resp.get("controlAction")
+        if ctrl == "continuous_on":
+            self._continuous_mode.set()
+            self._speak(reply, final_state=OrbState.LISTENING)
+            return
+        if ctrl == "continuous_off":
+            self._continuous_mode.clear()
+            self._speak(reply, final_state=OrbState.SLEEPING)
+            return
+
+        next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
+        self._speak(reply, final_state=next_st)
+        if ctrl == "quit_app" and self.on_quit_app is not None:
             self.on_quit_app()
 
     def _activate_listening(self, include_preroll: bool) -> None:
@@ -356,8 +378,8 @@ class VoicePipeline:
             self._handle_command(text, conf, audio)
         else:
             logger.info("[LISTEN_TIMEOUT] Nenhuma fala detectada após ativação.")
-            self.on_state(OrbState.SLEEPING)
-        time.sleep(0.45)
+            self.on_state(OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING)
+        time.sleep(0.35)
         self._preroll.clear()
         self._drain_queue()
         self.vosk.reset_wake()
@@ -365,6 +387,20 @@ class VoicePipeline:
     def _run(self) -> None:
         while not self._stop_event.is_set():
             try:
+                if self._continuous_mode.is_set():
+                    self.on_state(OrbState.LISTENING)
+                    text, conf, audio = self._listen_utterance(
+                        timeout_sec=self.listen_timeout_sec,
+                        preroll_chunks=None,
+                    )
+                    if not self._continuous_mode.is_set() or self._stop_event.is_set():
+                        continue
+                    if text:
+                        self._handle_command(text, conf, audio)
+                    self._preroll.clear()
+                    self._drain_queue()
+                    continue
+
                 if self._manual_trigger.is_set():
                     self._manual_trigger.clear()
                     self._drain_queue()

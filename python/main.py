@@ -356,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         orb.quit_requested.connect(quit_app)
         orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
         orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
+        orb.continuous_mode_toggled.connect(pipeline.set_continuous_mode)
         pipeline.start()
 
     hotkey_combo = str(config.get("ui", {}).get("emergency_hotkey", "Ctrl+Alt+Shift+K"))

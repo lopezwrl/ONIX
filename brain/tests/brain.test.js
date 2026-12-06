@@ -186,6 +186,54 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(byeRes.status, "ok");
     assert.equal(byeRes.controlAction, "quit_app");
 
+    // Continuous Modo Atento + descansar
+    const attOn = await router.handleMessage({
+      id: "1g",
+      type: "command",
+      text: "ônix fique atento",
+      speakerVerified: true,
+    });
+    assert.equal(attOn.controlAction, "continuous_on");
+    const attOff = await router.handleMessage({
+      id: "1h",
+      type: "command",
+      text: "descansar",
+      speakerVerified: true,
+    });
+    assert.equal(attOff.controlAction, "continuous_off");
+
+    // System RAM status & YouTube Music
+    const ramRes = await router.handleMessage({
+      id: "1i",
+      type: "command",
+      text: "quanto de memória eu tenho",
+      speakerVerified: true,
+    });
+    assert.equal(ramRes.status, "ok");
+    assert.match(ramRes.reply, /RAM/);
+
+    const ytmRes = await router.handleMessage({
+      id: "1j",
+      type: "command",
+      text: "abrir youtube music",
+      speakerVerified: true,
+    });
+    assert.equal(ytmRes.status, "ok");
+    assert.match(ytmRes.reply, /music\.youtube\.com/);
+
+    // Installed app lookup from systemProfile
+    router.systemProfile = {
+      installedApps: { teamviewer: "C:\\Program Files\\TeamViewer\\TeamViewer.exe" },
+    };
+    const tvRes = await router.handleMessage({
+      id: "1k",
+      type: "command",
+      text: "abre o teamviewer",
+      speakerVerified: true,
+    });
+    assert.equal(tvRes.status, "ok");
+    assert.match(tvRes.reply, /teamviewer/i);
+
     const emailRes = await router.handleMessage({
       id: "1b",
       type: "command",

@@ -21,6 +21,7 @@ export class CommandRouter {
     verifyRemotePin = null,
     telegramBot = null,
     mobilePwaInfo = null,
+    systemProfile = null,
   }) {
     this.config = config;
     this.rootDir = rootDir;
@@ -33,6 +34,7 @@ export class CommandRouter {
     this.verifyRemotePin = verifyRemotePin;
     this.telegramBot = telegramBot;
     this.mobilePwaInfo = mobilePwaInfo;
+    this.systemProfile = systemProfile;
     this.pendingRequests = new Map();
 
     this.integrationState = new Map([
@@ -378,6 +380,7 @@ export class CommandRouter {
       fetchFn: this.fetchFn,
       dryRun: this.dryRun,
       telegramBot: this.telegramBot,
+      systemProfile: this.systemProfile,
       transcript: normalizeText(rawTranscript),
       rawTranscript,
       matchedPhrase,

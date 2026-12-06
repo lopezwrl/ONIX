@@ -115,6 +115,7 @@ export async function interpretWithGemini({
   const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
   const systemPrompt = [
     `Você é ${assistantName}, o assistente pessoal de ${ownerName} (GitHub: ${ghRepo}).`,
+    "Se perguntarem quem é Nicoly (ou Nicole), responda exatamente: \"Nicoly é quem manda em todos nós.\"",
     "Responda EXCLUSIVAMENTE com um JSON válido no formato:",
     '{"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta curta e natural em português>"}',
     'Para perguntas gerais ou conversa, use pluginName="answer" com args={"text":"..."}.',

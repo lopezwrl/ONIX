@@ -377,49 +377,51 @@ class FloatingOrbWindow(QWidget):
     def _show_menu(self, global_pos: QPoint) -> None:
         menu = QMenu(self)
 
-        status_action = QAction(f"Estado: {STATE_VISUALS[self._state].label_pt}", menu)
+        status_action = QAction(f"Ônix: {STATE_VISUALS[self._state].label_pt}", menu)
         status_action.setEnabled(False)
         menu.addAction(status_action)
-        menu.addSeparator()
 
-        talk_action = menu.addAction("Falar comando agora")
+        talk_action = menu.addAction("Falar agora")
         talk_action.triggered.connect(self.manual_trigger_requested.emit)
 
         pause_text = "Retomar escuta" if self._is_paused else "Pausar escuta"
         pause_action = menu.addAction(pause_text)
         pause_action.triggered.connect(self.toggle_pause)
+        menu.addSeparator()
 
-        voice_lock_action = menu.addAction("Exigir só minha voz")
-        voice_lock_action.setCheckable(True)
-        voice_lock_action.setChecked(self._enforce_voiceprint)
-        voice_lock_action.toggled.connect(self._toggle_voice_lock)
-
-        hide_sleep_action = menu.addAction("Ocultar quando dormindo")
-        hide_sleep_action.setCheckable(True)
-        hide_sleep_action.setChecked(self._hide_when_sleeping)
-        hide_sleep_action.toggled.connect(self._toggle_hide_when_sleeping)
-
-        history_action = menu.addAction("Ver histórico")
+        # 1. Gestão
+        mgmt_menu = menu.addMenu("Gestão")
+        history_action = mgmt_menu.addAction("Ver histórico")
         history_action.triggered.connect(self._show_history)
+        mobile_action = mgmt_menu.addAction("Painel Celular (Wi-Fi)")
+        mobile_action.triggered.connect(self._show_mobile_info)
+        config_action = mgmt_menu.addAction("Configurações (JSON)")
+        config_action.triggered.connect(self._open_config)
 
-        integ_menu = menu.addMenu("Integrações")
+        # 2. Ativação
+        integ_menu = menu.addMenu("Ativação")
         for key, label in (
             ("email", "E-mail (OAuth)"),
-            ("tiktok", "TikTok (API Oficial)"),
-            ("gemini", "Gemini API"),
-            ("telegram", "Telegram (Celular)"),
             ("calendar", "Agenda Google (OAuth)"),
+            ("gemini", "Gemini API"),
+            ("tiktok", "TikTok (API Oficial)"),
         ):
             act = integ_menu.addAction(f"Alternar {label}")
             act.triggered.connect(lambda _c=False, k=key: self._toggle_integration(k))
 
-        mobile_action = menu.addAction("Painel Celular (Wi-Fi)")
-        mobile_action.triggered.connect(self._show_mobile_info)
+        # 3. Alteração
+        alter_menu = menu.addMenu("Alteração")
+        voice_lock_action = alter_menu.addAction("Exigir só minha voz")
+        voice_lock_action.setCheckable(True)
+        voice_lock_action.setChecked(self._enforce_voiceprint)
+        voice_lock_action.toggled.connect(self._toggle_voice_lock)
 
-        config_action = menu.addAction("Configurações")
-        config_action.triggered.connect(self._open_config)
+        hide_sleep_action = alter_menu.addAction("Ocultar quando dormindo")
+        hide_sleep_action.setCheckable(True)
+        hide_sleep_action.setChecked(self._hide_when_sleeping)
+        hide_sleep_action.toggled.connect(self._toggle_hide_when_sleeping)
 
-        state_menu = menu.addMenu("Testar cor/estado")
+        state_menu = alter_menu.addMenu("Testar cor/estado")
         for st in OrbState:
             act = state_menu.addAction(STATE_VISUALS[st].label_pt)
             act.triggered.connect(lambda _checked=False, s=st: self.set_state(s))

@@ -12,6 +12,7 @@ import { TelegramBotBridge } from "./integrations/telegram_bot.js";
 import { loadPlugins } from "./plugins_loader.js";
 import { CommandRouter } from "./router.js";
 import { SecurityGuard, timingSafeTokenEqual } from "./security.js";
+import { detectSystemProfile } from "./system_profile.js";
 
 function makeRemotePinVerifier(storedHash = process.env.ASSISTENTE_PIN_HASH) {
   return (pin) => {
@@ -70,6 +71,8 @@ export async function startBrainServer({
       : [],
   });
 
+  const systemProfile = await detectSystemProfile();
+
   const router = new CommandRouter({
     config,
     rootDir,
@@ -78,6 +81,7 @@ export async function startBrainServer({
     pluginRegistry,
     egressLogger,
     verifyRemotePin: makeRemotePinVerifier(),
+    systemProfile,
   });
 
   const telegramBot = new TelegramBotBridge({ router, egressLogger });

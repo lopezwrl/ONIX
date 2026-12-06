@@ -11,9 +11,10 @@ const ALLOWLISTED_SITES = {
 
 export default {
   name: "open_browser",
-  description: "Abre sites permitidos ou faz pesquisa no Google no navegador padrão.",
+  description: "Abre sites permitidos ou faz pesquisa no Google no navegador padrão (ex.: Brave).",
   phrases: [
     "abrir navegador",
+    "abrir brave",
     "abrir google",
     "abrir youtube",
     "abrir github",
@@ -63,11 +64,19 @@ export default {
     if (ctx.dryRun) {
       return { status: "ok", reply: `Abriria ${url}.` };
     }
-    execFile(
-      "powershell.exe",
-      ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `Start-Process '${url}'`],
-      { shell: false, windowsHide: true }
-    );
-    return { status: "ok", reply: `Abrindo ${label}.` };
+
+    const profile = ctx.systemProfile || {};
+    const browserPath = profile.defaultBrowserPath || profile.installedBrowsers?.brave;
+    if (browserPath) {
+      execFile(browserPath, [url], { shell: false, windowsHide: false }, () => {});
+    } else {
+      execFile(
+        "powershell.exe",
+        ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `Start-Process '${url}'`],
+        { shell: false, windowsHide: true }
+      );
+    }
+    const browserName = profile.defaultBrowser || "navegador padrão";
+    return { status: "ok", reply: `Abrindo ${label} no ${browserName}.` };
   },
 };

@@ -1,10 +1,16 @@
 export default {
   name: "identity",
-  description: "Apresenta o Ônix, seu criador/dono e o repositório oficial no GitHub.",
+  description: "Apresenta o Ônix, sua desenvolvedora Loreny, Nicoly e o repositório oficial no GitHub.",
   phrases: [
     "qual seu nome",
     "qual e o seu nome",
     "quem e voce",
+    "quem e sua desenvolvedora",
+    "quem te desenvolveu",
+    "quem e nicole",
+    "quem e nicoly",
+    "quem e a nicole",
+    "quem e a nicoly",
     "mais informacoes",
     "me de mais informacoes",
     "qual nosso github",
@@ -24,7 +30,7 @@ export default {
     type: "object",
     additionalProperties: false,
     properties: {
-      topic: { type: "string", enum: ["identity", "github"] },
+      topic: { type: "string", enum: ["identity", "github", "nicoly"] },
     },
   },
   async execute(args, ctx) {
@@ -35,6 +41,13 @@ export default {
     const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
     const norm = (ctx.transcript || "").toLowerCase();
 
+    if (args?.topic === "nicoly" || norm.includes("nicole") || norm.includes("nicoly")) {
+      return {
+        status: "ok",
+        reply: "Nicoly é quem manda em todos nós.",
+      };
+    }
+
     if (args?.topic === "github" || norm.includes("github") || norm.includes("informac")) {
       return {
         status: "ok",
@@ -44,7 +57,7 @@ export default {
 
     return {
       status: "ok",
-      reply: `Olá! Eu sou o ${name}, assistente pessoal de ${owner}. Nosso GitHub é ${ghUser} barra ONIX.`,
+      reply: `Olá! Eu sou o ${name}, assistente pessoal desenvolvido por ${owner}. Nosso GitHub é ${ghUser} barra ONIX.`,
     };
   },
 };

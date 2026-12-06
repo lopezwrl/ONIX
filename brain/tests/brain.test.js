@@ -119,6 +119,17 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(idRes.status, "ok");
     assert.match(idRes.reply, /lopezwrl/);
 
+    const nicolyRes = await router.handleMessage({
+      id: "1a2",
+      type: "command",
+      text: "ônix quem é nicole",
+      confidence: 0.9,
+      speakerVerified: true,
+      speakerScore: 0.82,
+    });
+    assert.equal(nicolyRes.status, "ok");
+    assert.equal(nicolyRes.reply, "Nicoly é quem manda em todos nós.");
+
     const calcRes = await router.handleMessage({
       id: "1c",
       type: "command",

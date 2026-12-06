@@ -79,8 +79,8 @@ class VoicePipeline:
         self.on_quit_app = on_quit_app
 
         stt_cfg = config.get("stt", {})
-        self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 7.0))
-        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 1.3))
+        self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
+        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 2.4))
         self.emergency_phrase = normalize_pt(str(stt_cfg.get("emergency_phrase", "silêncio total")))
 
         priv_cfg = config.get("privacy", {})
@@ -147,6 +147,18 @@ class VoicePipeline:
     ) -> tuple[str, float, np.ndarray]:
         self.vosk.start_command_capture()
         buffers: list[np.ndarray] = list(preroll_chunks) if preroll_chunks else []
+        segments: list[str] = []
+        confs: list[float] = []
+
+        # Adaptive speech threshold from recent ambient noise (handles fan/room noise)
+        recent = list(self._preroll)[-15:]
+        ambient_rms = (
+            float(np.median([compute_normalized_rms(c, noise_floor=0.004, gain=8.0) for c in recent]))
+            if recent
+            else 0.01
+        )
+        speech_thresh = max(0.045, min(0.25, ambient_rms * 1.9 + 0.02))
+
         started = time.monotonic()
         last_speech = started
         heard_speech = False
@@ -164,18 +176,27 @@ class VoicePipeline:
             if chunk is None:
                 break
             buffers.append(chunk)
-            if compute_normalized_rms(chunk, noise_floor=0.008, gain=8.0) > 0.04:
+            if compute_normalized_rms(chunk, noise_floor=0.004, gain=8.0) > speech_thresh:
                 heard_speech = True
                 last_speech = time.monotonic()
 
             res = self.vosk.process_command_chunk(chunk)
             if res is not None and res.text:
-                audio = np.concatenate(buffers) if buffers else np.zeros(0, dtype=np.float32)
-                return res.text, res.confidence, audio
+                # Accumulate across pauses/commas so user can speak full sentences
+                segments.append(res.text)
+                confs.append(res.confidence)
+                heard_speech = True
+                last_speech = time.monotonic()
 
         final_res = self.vosk.finish_command_capture()
+        if final_res.text:
+            segments.append(final_res.text)
+            confs.append(final_res.confidence)
+
+        full_text = " ".join(s.strip() for s in segments if s.strip()).strip()
+        avg_conf = sum(confs) / len(confs) if confs else 0.0
         audio = np.concatenate(buffers) if buffers else np.zeros(0, dtype=np.float32)
-        return final_res.text, final_res.confidence, audio
+        return full_text, avg_conf, audio
 
     def _maybe_save_raw_audio(self, audio: np.ndarray) -> None:
         if not self.record_raw_audio or audio.size == 0:

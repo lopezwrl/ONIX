@@ -28,8 +28,8 @@
     "wake_words": ["ônix", "computador", "assistente"],
     "emergency_phrase": "silêncio total",
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
-    "listen_timeout_sec": 7.0,
-    "silence_end_sec": 1.3,
+    "listen_timeout_sec": 25.0,
+    "silence_end_sec": 2.4,
     "openwakeword_model_path": ""
   },
   "tts": {

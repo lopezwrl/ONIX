@@ -1,4 +1,4 @@
-"""Transparent floating orb widget with 30fps breathing and RMS pulse."""
+"""Transparent 3D fragmented particle-orb widget with 30fps breathing and voice expansion."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPoint, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -26,25 +26,45 @@ from python.ui.history_dialog import HistoryDialog
 from python.ui.pin_dialog import PinVerificationDialog
 from python.ui.states import STATE_VISUALS, OrbState
 
+PARTICLE_COUNT = 132
+GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
+
+
+def _build_fibonacci_sphere(count: int = PARTICLE_COUNT) -> list[tuple[float, float, float, float]]:
+    """Precompute unit-sphere coordinates and phase offsets for particles."""
+    pts: list[tuple[float, float, float, float]] = []
+    for i in range(count):
+        y = 1.0 - (2.0 * (i + 0.5)) / count
+        r = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = i * GOLDEN_ANGLE
+        x = math.cos(theta) * r
+        z = math.sin(theta) * r
+        seed = (i * 0.43) % (2.0 * math.pi)
+        pts.append((x, y, z, seed))
+    return pts
+
+
+SPHERE_POINTS = _build_fibonacci_sphere()
+
 
 def compute_orb_render_params(
     state: OrbState,
     phase: float,
     rms_level: float,
 ) -> tuple[float, float, float]:
-    """Compute (scale, glow_strength, secondary_mix) for the orb."""
+    """Compute (scale, glow_strength, secondary_mix) for the particle orb."""
     vis = STATE_VISUALS[state]
-    breath = 0.5 * (1.0 + math.sin(phase))  # [0.0, 1.0]
+    breath = 0.5 * (1.0 + math.sin(phase))
     voice_boost = max(0.0, min(1.0, rms_level))
 
     if state in (OrbState.LISTENING, OrbState.SPEAKING):
-        scale = 0.72 + vis.breath_depth * breath + 0.24 * voice_boost
-        glow = min(1.0, vis.base_alpha * 0.75 + 0.35 * voice_boost + 0.08 * breath)
+        scale = 0.68 + vis.breath_depth * breath + 0.34 * voice_boost
+        glow = min(1.0, vis.base_alpha * 0.72 + 0.38 * voice_boost + 0.08 * breath)
     else:
-        # Subtle breathing in rest/thinking/error/offline; slight mic reaction when sleeping
-        mic_subtle = 0.08 * voice_boost if state == OrbState.SLEEPING else 0.0
-        scale = 0.72 + vis.breath_depth * breath + mic_subtle
-        glow = min(1.0, vis.base_alpha * (0.85 + 0.15 * breath) + 0.15 * mic_subtle)
+        # Even at rest/sleeping, voice RMS expands the particle sphere smoothly
+        mic_react = 0.28 * voice_boost if state == OrbState.SLEEPING else 0.06 * voice_boost
+        scale = 0.66 + vis.breath_depth * breath + mic_react
+        glow = min(1.0, vis.base_alpha * (0.82 + 0.18 * breath) + 0.30 * mic_react)
 
     secondary_mix = breath if state == OrbState.THINKING else 0.35
     return scale, glow, secondary_mix
@@ -64,11 +84,12 @@ def _lerp_rgb(
 
 
 class FloatingOrbWindow(QWidget):
-    """Frameless, always-on-top, transparent floating orb."""
+    """Frameless, always-on-top 3D particle orb widget."""
 
     state_requested = pyqtSignal(object)
     speaking_level_requested = pyqtSignal(float)
     pause_requested = pyqtSignal()
+    manual_trigger_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -88,13 +109,14 @@ class FloatingOrbWindow(QWidget):
         self.pause_requested.connect(self._pause_from_signal)
 
         ui_cfg = config.get("ui", {})
-        self.orb_size: int = int(ui_cfg.get("size_px", 72))
+        self.orb_size: int = int(ui_cfg.get("size_px", 82))
         self.margin_px: int = int(ui_cfg.get("margin_px", 24))
         self.corner: str = str(ui_cfg.get("corner", "bottom-right"))
         self.max_fps: int = max(1, min(30, int(ui_cfg.get("max_fps", 30))))
         self.draggable: bool = bool(ui_cfg.get("draggable", True))
 
-        self.canvas_size: int = int(self.orb_size * 1.65)
+        # Extra margin so voice-expanded particles never clip at widget border
+        self.canvas_size: int = int(self.orb_size * 1.95)
         self.setFixedSize(self.canvas_size, self.canvas_size)
 
         self.setWindowFlags(
@@ -109,11 +131,13 @@ class FloatingOrbWindow(QWidget):
         self._speaking_level: float = 0.0
         self._is_paused: bool = False
         self._phase: float = 0.0
+        self._rot_angle: float = 0.0
         self._last_tick: float = time.monotonic()
 
-        self._render_scale: float = 0.75
-        self._render_glow: float = 0.55
+        self._render_scale: float = 0.68
+        self._render_glow: float = 0.68
         self._render_mix: float = 0.35
+        self._render_rms: float = 0.0
         self._last_render_key: tuple[Any, ...] | None = None
 
         self._drag_origin: QPoint | None = None
@@ -165,7 +189,7 @@ class FloatingOrbWindow(QWidget):
     def _update_tooltip(self) -> None:
         label = STATE_VISUALS[self._state].label_pt
         suffix = " (Escuta pausada)" if self._is_paused else ""
-        self.setToolTip(f"Assistente: {label}{suffix}")
+        self.setToolTip(f"Assistente: {label}{suffix}\nDuplo clique: falar agora | Clique: menu")
 
     def toggle_pause(self) -> None:
         self._is_paused = not self._is_paused
@@ -187,7 +211,6 @@ class FloatingOrbWindow(QWidget):
             self.toggle_pause()
 
     def prompt_pin_sync(self, action_summary: str, challenge_phrase: str | None = None) -> tuple[bool, str, str]:
-        """Thread-safe synchronous PIN modal prompt (must be called via QMetaObject or signal)."""
         dlg = PinVerificationDialog(action_summary, challenge_phrase=challenge_phrase, parent=self)
         ok = dlg.exec() == PinVerificationDialog.DialogCode.Accepted
         pin, ch = dlg.get_values()
@@ -201,13 +224,14 @@ class FloatingOrbWindow(QWidget):
         self._last_tick = now
 
         vis = STATE_VISUALS[self._state]
-        self._phase = (self._phase + dt * vis.breath_speed) % (2.0 * math.pi)
-
         rms = 0.0
         if self._state == OrbState.SPEAKING:
             rms = self._speaking_level
         elif not self._is_paused and self.mic_monitor is not None:
             rms = self.mic_monitor.get_level()
+
+        self._phase = (self._phase + dt * vis.breath_speed) % (2.0 * math.pi)
+        self._rot_angle = (self._rot_angle + dt * (vis.rot_speed + 1.4 * rms)) % (2.0 * math.pi)
 
         scale, glow, mix = compute_orb_render_params(self._state, self._phase, rms)
         render_key = (
@@ -215,6 +239,8 @@ class FloatingOrbWindow(QWidget):
             round(scale, 3),
             round(glow, 3),
             round(mix, 2),
+            round(self._rot_angle, 2),
+            round(rms, 2),
         )
         if render_key == self._last_render_key:
             return
@@ -223,6 +249,7 @@ class FloatingOrbWindow(QWidget):
         self._render_scale = scale
         self._render_glow = glow
         self._render_mix = mix
+        self._render_rms = rms
         self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -232,39 +259,62 @@ class FloatingOrbWindow(QWidget):
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
-        core_radius = (self.orb_size / 2.0) * self._render_scale
-        halo_radius = min(self.width() / 2.0 - 2.0, core_radius * 1.48)
-
+        base_radius = (self.orb_size / 2.0) * self._render_scale
+        rms = self._render_rms
         vis = STATE_VISUALS[self._state]
         r, g, b = _lerp_rgb(vis.primary_rgb, vis.secondary_rgb, self._render_mix)
 
-        # Soft outer glow
-        halo = QRadialGradient(cx, cy, halo_radius)
-        halo.setColorAt(0.0, QColor(r, g, b, int(185 * self._render_glow)))
-        halo.setColorAt(0.58, QColor(r, g, b, int(95 * self._render_glow)))
-        halo.setColorAt(1.0, QColor(r, g, b, 0))
+        # Subtle dark-tinted backdrop glow so glowing dots pop on light or dark wallpapers
+        aura_r = min(self.width() / 2.0 - 2.0, base_radius * (1.42 + 0.18 * rms))
+        aura = QRadialGradient(cx, cy, aura_r)
+        aura.setColorAt(0.0, QColor(r, g, b, int(75 * self._render_glow)))
+        aura.setColorAt(0.55, QColor(10, 14, 24, int(52 * self._render_glow)))
+        aura.setColorAt(1.0, QColor(r, g, b, 0))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(halo)
-        painter.drawEllipse(
-            int(cx - halo_radius),
-            int(cy - halo_radius),
-            int(halo_radius * 2),
-            int(halo_radius * 2),
-        )
+        painter.setBrush(aura)
+        painter.drawEllipse(QPointF(cx, cy), aura_r, aura_r)
 
-        # Core sphere with subtle highlight
-        core = QRadialGradient(cx - core_radius * 0.28, cy - core_radius * 0.28, core_radius * 1.2)
-        hi_r, hi_g, hi_b = _lerp_rgb((r, g, b), (255, 255, 255), 0.45)
-        core.setColorAt(0.0, QColor(hi_r, hi_g, hi_b, int(245 * self._render_glow)))
-        core.setColorAt(0.55, QColor(r, g, b, int(235 * self._render_glow)))
-        core.setColorAt(1.0, QColor(max(0, r - 35), max(0, g - 35), max(0, b - 35), int(220 * self._render_glow)))
-        painter.setBrush(core)
-        painter.drawEllipse(
-            int(cx - core_radius),
-            int(cy - core_radius),
-            int(core_radius * 2),
-            int(core_radius * 2),
-        )
+        cos_y = math.cos(self._rot_angle)
+        sin_y = math.sin(self._rot_angle)
+        tilt = 0.30 * math.sin(self._phase * 0.45)
+        cos_x = math.cos(tilt)
+        sin_x = math.sin(tilt)
+
+        projected: list[tuple[float, float, float, float, float]] = []
+        for idx, (ux, uy, uz, seed) in enumerate(SPHERE_POINTS):
+            # Rotate Y then X
+            rx = ux * cos_y + uz * sin_y
+            rz1 = -ux * sin_y + uz * cos_y
+            ry = uy * cos_x - rz1 * sin_x
+            rz = uy * sin_x + rz1 * cos_x
+
+            # Rest breathing wave + dynamic voice burst expansion per particle
+            rest_wave = 0.045 * math.sin(self._phase * 2.0 + seed * 2.0)
+            voice_wave = (0.20 * rms) * (0.5 + 0.5 * math.sin(self._phase * 5.2 + seed * 3.0))
+            radial = base_radius * (1.0 + rest_wave + voice_wave)
+
+            px = cx + rx * radial
+            py = cy + ry * radial
+            depth = (rz + 1.0) * 0.5  # 0 (back) .. 1 (front)
+            projected.append((rz, px, py, depth, idx / PARTICLE_COUNT))
+
+        projected.sort(key=lambda item: item[0])
+
+        for _rz, px, py, depth, frac in projected:
+            fade = (0.22 + 0.78 * (depth ** 1.3)) * self._render_glow
+            if self._state == OrbState.THINKING:
+                pr, pg, pb = _lerp_rgb(vis.primary_rgb, vis.secondary_rgb, (frac + 0.5 * math.sin(self._phase)) % 1.0)
+            else:
+                pr, pg, pb = _lerp_rgb((r, g, b), vis.secondary_rgb, depth * 0.55 + 0.25 * rms)
+
+            dot_r = (0.95 + 2.35 * depth) * (1.0 + 0.45 * rms)
+            painter.setBrush(QColor(pr, pg, pb, max(18, min(255, int(255 * fade)))))
+            painter.drawEllipse(QPointF(px, py), dot_r, dot_r)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.manual_trigger_requested.emit()
+            event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -302,6 +352,9 @@ class FloatingOrbWindow(QWidget):
         status_action.setEnabled(False)
         menu.addAction(status_action)
         menu.addSeparator()
+
+        talk_action = menu.addAction("Falar comando agora")
+        talk_action.triggered.connect(self.manual_trigger_requested.emit)
 
         pause_text = "Retomar escuta" if self._is_paused else "Pausar escuta"
         pause_action = menu.addAction(pause_text)

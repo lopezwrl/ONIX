@@ -5,6 +5,23 @@ import { normalizeText } from "./security.js";
 
 const VALID_RISKS = new Set(["low", "medium", "high"]);
 
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i += 1) dp[i][0] = i;
+  for (let j = 0; j <= n; j += 1) dp[0][j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[m][n];
+}
+
 /**
  * Dynamically loads and validates all plugin modules from /brain/plugins.
  */
@@ -36,10 +53,14 @@ export async function loadPlugins(pluginsDir) {
 }
 
 /**
- * Matches normalized transcript against registered plugin phrases (longest match wins).
+ * Matches normalized transcript against registered plugin phrases:
+ * 1) Exact substring match (longest wins)
+ * 2) Fuzzy match for minor offline STT typos (similarity >= 0.78)
  */
 export function matchPluginByPhrase(transcript, pluginRegistry) {
-  const norm = normalizeText(transcript);
+  const norm = normalizeText(transcript).replace(/^(computador|assistente|chat)\s+/i, "").trim();
+  if (!norm) return null;
+
   let best = null;
   let bestLen = 0;
 
@@ -49,6 +70,21 @@ export function matchPluginByPhrase(transcript, pluginRegistry) {
       if (pNorm && norm.includes(pNorm) && pNorm.length > bestLen) {
         best = { plugin, matchedPhrase: pNorm, transcript: norm };
         bestLen = pNorm.length;
+      }
+    }
+  }
+  if (best) return best;
+
+  let bestSim = 0;
+  for (const plugin of pluginRegistry.values()) {
+    for (const phrase of plugin.phrases) {
+      const pNorm = normalizeText(phrase);
+      if (!pNorm || Math.abs(norm.length - pNorm.length) > 6) continue;
+      const dist = levenshtein(norm, pNorm);
+      const sim = 1 - dist / Math.max(norm.length, pNorm.length);
+      if (sim >= 0.78 && sim > bestSim) {
+        best = { plugin, matchedPhrase: pNorm, transcript: norm };
+        bestSim = sim;
       }
     }
   }

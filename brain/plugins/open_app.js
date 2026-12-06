@@ -3,7 +3,15 @@ import { execFile } from "node:child_process";
 export default {
   name: "open_app",
   description: "Abre um aplicativo da allowlist local.",
-  phrases: ["abrir bloco de notas", "abrir notepad", "abrir calculadora", "abrir explorador"],
+  phrases: [
+    "abrir bloco de notas",
+    "abre bloco de notas",
+    "abrir notepad",
+    "abrir calculadora",
+    "abre calculadora",
+    "abrir explorador",
+    "abre explorador",
+  ],
   risk: "low",
   parametersSchema: {
     type: "object",

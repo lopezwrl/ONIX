@@ -1,7 +1,9 @@
-"""Offline-first voice pipeline: wake word -> Vosk STT -> speaker verify -> Brain -> Piper TTS."""
+"""Offline-first voice pipeline: wake word -> chime -> Vosk STT -> speaker verify -> Brain -> Piper TTS."""
 
 from __future__ import annotations
 
+import collections
+import logging
 import queue
 import threading
 import time
@@ -12,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import sounddevice as sd
 
 from python.audio.mic_monitor import MicMonitor, compute_normalized_rms
 from python.audio.tts_piper import PiperTTS
@@ -23,6 +26,25 @@ from python.voiceprint.speaker_id import SpeakerVerifier
 
 CONFIRM_WORDS = ("sim", "confirmo", "confirmar", "pode", "positivo", "autorizo", "ok")
 DENY_WORDS = ("nao", "cancelar", "cancela", "negativo", "pare")
+
+logger = logging.getLogger("assistente.voice")
+
+
+def play_listening_chime(sample_rate: int = 16000) -> None:
+    """Play a gentle two-tone chime confirming the assistant is listening."""
+    try:
+        dur1 = int(0.055 * sample_rate)
+        dur2 = int(0.075 * sample_rate)
+        t1 = np.linspace(0.0, 0.055, dur1, endpoint=False, dtype=np.float32)
+        t2 = np.linspace(0.0, 0.075, dur2, endpoint=False, dtype=np.float32)
+        env1 = np.sin(np.pi * t1 / 0.055)
+        env2 = np.sin(np.pi * t2 / 0.075)
+        tone1 = 0.14 * env1 * np.sin(2.0 * np.pi * 660.0 * t1)
+        tone2 = 0.14 * env2 * np.sin(2.0 * np.pi * 880.0 * t2)
+        chime = np.concatenate([tone1, tone2]).astype(np.float32)
+        sd.play(chime, samplerate=sample_rate, blocking=False)
+    except Exception as exc:
+        logger.warning("Falha ao tocar chime: %s", exc)
 
 
 class VoicePipeline:
@@ -56,7 +78,7 @@ class VoicePipeline:
 
         stt_cfg = config.get("stt", {})
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 7.0))
-        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 1.2))
+        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 1.3))
         self.emergency_phrase = normalize_pt(str(stt_cfg.get("emergency_phrase", "silêncio total")))
 
         priv_cfg = config.get("privacy", {})
@@ -66,7 +88,9 @@ class VoicePipeline:
         vp_cfg = config.get("voiceprint", {})
         self.enforce_verification = bool(vp_cfg.get("enforce_verification", True))
 
-        self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=128)
+        self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=160)
+        self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=65)
+        self._manual_trigger = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -91,6 +115,10 @@ class VoicePipeline:
             self._thread.join(timeout=2.0)
             self._thread = None
 
+    def trigger_manual_listen(self) -> None:
+        """Manually open the listening window (e.g. double-click on orb)."""
+        self._manual_trigger.set()
+
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
         try:
             self._queue.put_nowait(chunk)
@@ -104,9 +132,13 @@ class VoicePipeline:
             except queue.Empty:
                 break
 
-    def _listen_utterance(self, timeout_sec: float) -> tuple[str, float, np.ndarray]:
+    def _listen_utterance(
+        self,
+        timeout_sec: float,
+        preroll_chunks: list[np.ndarray] | None = None,
+    ) -> tuple[str, float, np.ndarray]:
         self.vosk.start_command_capture()
-        buffers: list[np.ndarray] = []
+        buffers: list[np.ndarray] = list(preroll_chunks) if preroll_chunks else []
         started = time.monotonic()
         last_speech = started
         heard_speech = False
@@ -124,7 +156,7 @@ class VoicePipeline:
             if chunk is None:
                 break
             buffers.append(chunk)
-            if compute_normalized_rms(chunk, noise_floor=0.008, gain=8.0) > 0.05:
+            if compute_normalized_rms(chunk, noise_floor=0.008, gain=8.0) > 0.04:
                 heard_speech = True
                 last_speech = time.monotonic()
 
@@ -154,13 +186,19 @@ class VoicePipeline:
         if not text:
             self.on_state(final_state)
             return
-        if self.tts.is_ready:
-            self.on_state(OrbState.SPEAKING)
-            self.tts.speak(text, on_level=self.on_speaking_level)
-        self.on_speaking_level(0.0)
-        self.on_state(final_state)
+        logger.info("[SPEAK] %s", text)
+        try:
+            if self.tts.is_ready:
+                self.on_state(OrbState.SPEAKING)
+                self.tts.speak(text, on_level=self.on_speaking_level)
+        except Exception as exc:
+            logger.exception("[TTS_ERROR] %s", exc)
+        finally:
+            self.on_speaking_level(0.0)
+            self.on_state(final_state)
 
     def _handle_command(self, text: str, confidence: float, audio: np.ndarray) -> None:
+        logger.info("[HEARD] text=%r conf=%.2f samples=%d", text, confidence, audio.size)
         if self.emergency_phrase in normalize_pt(text):
             self.on_emergency_pause()
             return
@@ -169,7 +207,18 @@ class VoicePipeline:
         self._maybe_save_raw_audio(audio)
 
         vr = self.verifier.verify(audio)
-        speaker_verified = vr.verified if (vr.enrolled and self.enforce_verification) else (not self.enforce_verification or not vr.enrolled)
+        logger.info(
+            "[VOICEPRINT] enrolled=%s verified=%s score=%.3f reason=%s",
+            vr.enrolled,
+            vr.verified,
+            vr.score,
+            vr.reason,
+        )
+        speaker_verified = (
+            vr.verified
+            if (vr.enrolled and self.enforce_verification)
+            else (not self.enforce_verification or not vr.enrolled)
+        )
 
         resp = self.brain.request(
             {
@@ -182,6 +231,7 @@ class VoicePipeline:
                 "timestamp": datetime.now().isoformat(),
             }
         )
+        logger.info("[BRAIN] resp=%s", resp)
         self._process_brain_response(resp)
 
     def _process_brain_response(self, resp: dict[str, Any]) -> None:
@@ -191,8 +241,9 @@ class VoicePipeline:
         if status == "needs_confirmation":
             self._speak(reply or "Confirma esta ação?", final_state=OrbState.LISTENING)
             self._drain_queue()
-            answer_text, _, _ = self._listen_utterance(timeout_sec=5.0)
+            answer_text, _, _ = self._listen_utterance(timeout_sec=5.5)
             norm = normalize_pt(answer_text)
+            logger.info("[CONFIRM_HEARD] %r", answer_text)
             confirmed = any(w in norm.split() or w in norm for w in CONFIRM_WORDS) and not any(
                 w in norm.split() for w in DENY_WORDS
             )
@@ -234,28 +285,57 @@ class VoicePipeline:
             return
         self._speak(reply, final_state=OrbState.SLEEPING)
 
+    def _activate_listening(self, include_preroll: bool) -> None:
+        self.on_state(OrbState.LISTENING)
+        play_listening_chime(int(self.config.get("audio", {}).get("sample_rate", 16000)))
+        preroll = list(self._preroll) if include_preroll else []
+        text, conf, audio = self._listen_utterance(
+            timeout_sec=self.listen_timeout_sec,
+            preroll_chunks=preroll,
+        )
+        if text:
+            self._handle_command(text, conf, audio)
+        else:
+            logger.info("[LISTEN_TIMEOUT] Nenhuma fala detectada após ativação.")
+            self._speak("Não ouvi o comando.", final_state=OrbState.SLEEPING)
+        self._preroll.clear()
+        self._drain_queue()
+
     def _run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                chunk = self._queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if chunk is None:
-                break
-            if not self.vosk.is_ready:
-                continue
+                if self._manual_trigger.is_set():
+                    self._manual_trigger.clear()
+                    self._drain_queue()
+                    if self.vosk.is_ready:
+                        logger.info("[WAKE] Acionamento manual pelo usuário")
+                        self._activate_listening(include_preroll=False)
+                    else:
+                        self._speak("Modelo de voz offline não carregado.", final_state=OrbState.ERROR)
+                    continue
 
-            wake_hit = self.vosk.process_wake_chunk(chunk)
-            if wake_hit == "emergency":
-                self.on_emergency_pause()
-                self._drain_queue()
-                continue
-            if wake_hit == "wake":
-                self.on_state(OrbState.LISTENING)
-                self._drain_queue()
-                text, conf, audio = self._listen_utterance(timeout_sec=self.listen_timeout_sec)
-                if text:
-                    self._handle_command(text, conf, audio)
-                else:
-                    self.on_state(OrbState.SLEEPING)
-                self._drain_queue()
+                try:
+                    chunk = self._queue.get(timeout=0.15)
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    break
+                self._preroll.append(chunk)
+                if not self.vosk.is_ready:
+                    continue
+
+                wake_hit = self.vosk.process_wake_chunk(chunk)
+                if wake_hit == "emergency":
+                    logger.info("[EMERGENCY] Frase de emergência detectada")
+                    self.on_emergency_pause()
+                    self._preroll.clear()
+                    self._drain_queue()
+                    continue
+                if wake_hit == "wake":
+                    logger.info("[WAKE] Palavra de ativação detectada")
+                    self._activate_listening(include_preroll=True)
+            except Exception as exc:
+                logger.exception("[PIPELINE_ERROR] %s", exc)
+                self.on_state(OrbState.ERROR)
+                time.sleep(0.4)
+                self.on_state(OrbState.SLEEPING)

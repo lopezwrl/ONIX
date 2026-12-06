@@ -1,6 +1,6 @@
 {
   "ui": {
-    "size_px": 72,
+    "size_px": 82,
     "margin_px": 24,
     "corner": "bottom-right",
     "max_fps": 30,
@@ -17,10 +17,11 @@
   },
   "stt": {
     "wake_word": "computador",
+    "wake_words": ["computador", "assistente"],
     "emergency_phrase": "silêncio total",
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
     "listen_timeout_sec": 7.0,
-    "silence_end_sec": 1.2,
+    "silence_end_sec": 1.3,
     "openwakeword_model_path": ""
   },
   "tts": {
@@ -32,7 +33,7 @@
   "voiceprint": {
     "onnx_model_path": "models/voiceprint/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
     "store_path": "data/voiceprint.enc",
-    "similarity_threshold": 0.65,
+    "similarity_threshold": 0.48,
     "enroll_phrases": [
       "computador abrir sistema pessoal",
       "computador verificar minha voz agora",

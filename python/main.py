@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import logging
 import os
 import signal
 import subprocess
@@ -177,8 +178,22 @@ def _start_brain_process(
     return proc, session_token
 
 
+def _setup_logging() -> None:
+    log_path = ROOT_DIR / "data" / "assistant.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    _setup_logging()
     config = load_config()
 
     app = QApplication(sys.argv)
@@ -223,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         model_path=ROOT_DIR / str(stt_cfg.get("vosk_model_path", "models/vosk-model-small-pt-0.3")),
         sample_rate=int(config.get("audio", {}).get("sample_rate", 16000)),
         wake_word=str(stt_cfg.get("wake_word", "computador")),
+        wake_words=list(stt_cfg.get("wake_words", ["computador", "assistente"])),
         emergency_phrase=str(stt_cfg.get("emergency_phrase", "silêncio total")),
         openwakeword_model_path=stt_cfg.get("openwakeword_model_path") or None,
     )
@@ -315,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
             on_emergency_pause=lambda: orb.pause_requested.emit(),
             request_pin=pin_bridge.request_pin,
         )
+        orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
         pipeline.start()
 
     hotkey_combo = str(config.get("ui", {}).get("emergency_hotkey", "Ctrl+Alt+Shift+K"))

@@ -41,12 +41,17 @@ class VoskEngine:
         model_path: str | Path,
         sample_rate: int = 16000,
         wake_word: str = "computador",
+        wake_words: list[str] | None = None,
         emergency_phrase: str = "silêncio total",
         openwakeword_model_path: str | Path | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         self.sample_rate = sample_rate
-        self.wake_word = normalize_pt(wake_word)
+        raw_words = wake_words if wake_words else [wake_word]
+        self.wake_words = [normalize_pt(w) for w in raw_words if normalize_pt(w)]
+        if not self.wake_words:
+            self.wake_words = ["computador"]
+        self.wake_word = self.wake_words[0]
         self.emergency_phrase = normalize_pt(emergency_phrase)
         self.openwakeword_model_path = Path(openwakeword_model_path) if openwakeword_model_path else None
 
@@ -67,10 +72,14 @@ class VoskEngine:
 
         SetLogLevel(-1)
         self._model = Model(str(self.model_path))
-        grammar = json.dumps(
-            [self.wake_word, f"{self.wake_word} {self.emergency_phrase}", self.emergency_phrase, "[unk]"],
-            ensure_ascii=False,
-        )
+        grammar_words: list[str] = []
+        for ww in self.wake_words:
+            grammar_words.append(ww)
+            grammar_words.append(f"{ww} {self.emergency_phrase}")
+        grammar_words.append(self.emergency_phrase)
+        grammar_words.append("[unk]")
+        grammar = json.dumps(grammar_words, ensure_ascii=False)
+
         self._wake_rec = KaldiRecognizer(self._model, float(self.sample_rate), grammar)
         self._cmd_rec = KaldiRecognizer(self._model, float(self.sample_rate))
         self._cmd_rec.SetWords(True)
@@ -103,9 +112,10 @@ class VoskEngine:
         if self.emergency_phrase in text:
             self._wake_rec.Reset()
             return "emergency"
-        if self.wake_word in text:
-            self._wake_rec.Reset()
-            return "wake"
+        for ww in self.wake_words:
+            if ww in text.split():
+                self._wake_rec.Reset()
+                return "wake"
         return None
 
     def start_command_capture(self) -> None:

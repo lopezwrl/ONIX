@@ -17,11 +17,14 @@ from python.security.vault import SecretVault
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     """Compute cosine similarity between two 1D embedding vectors."""
-    norm_a = float(np.linalg.norm(a))
-    norm_b = float(np.linalg.norm(b))
+    a_clean = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    b_clean = np.nan_to_num(b, nan=0.0, posinf=0.0, neginf=0.0)
+    norm_a = float(np.linalg.norm(a_clean))
+    norm_b = float(np.linalg.norm(b_clean))
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
-    return float(np.dot(a, b) / (norm_a * norm_b))
+    score = float(np.dot(a_clean, b_clean) / (norm_a * norm_b))
+    return score if np.isfinite(score) else 0.0
 
 
 @dataclass(frozen=True)
@@ -87,10 +90,15 @@ class SpeakerVerifier:
         """Compute L2-normalized speaker embedding from 16kHz float32 mono audio."""
         if self._extractor is None:
             raise RuntimeError("Modelo ONNX de timbre não carregado.")
+        min_samples = int(0.45 * self.sample_rate)
+        samples = audio_float32.astype(np.float32)
+        if samples.size < min_samples:
+            samples = np.pad(samples, (0, min_samples - samples.size), mode="constant")
         stream = self._extractor.create_stream()
-        stream.accept_waveform(sample_rate=self.sample_rate, waveform=audio_float32.astype(np.float32))
+        stream.accept_waveform(sample_rate=self.sample_rate, waveform=samples)
         stream.input_finished()
         emb = np.asarray(self._extractor.compute(stream), dtype=np.float32)
+        emb = np.nan_to_num(emb, nan=0.0, posinf=0.0, neginf=0.0)
         norm = float(np.linalg.norm(emb))
         if norm > 0.0:
             emb = emb / norm

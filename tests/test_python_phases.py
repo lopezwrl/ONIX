@@ -36,12 +36,19 @@ class _MemoryBackend:
 
 def test_vosk_helpers_and_missing_model(tmp_path: Path) -> None:
     assert normalize_pt("Computador, Silêncio Total!") == "computador, silencio total!"
-    engine = VoskEngine(model_path=tmp_path / "missing-vosk")
+    engine = VoskEngine(model_path=tmp_path / "missing-vosk", wake_words=["computador", "assistente"])
+    assert engine.wake_words == ["computador", "assistente"]
     assert engine.load() is False
     assert engine.is_ready is False
     pcm = engine._to_pcm16_bytes(np.array([0.0, 0.5, -0.5], dtype=np.float32))
     assert len(pcm) == 6
     assert _extract_confidence({"text": "que horas sao", "result": [{"conf": 0.9}, {"conf": 0.7}]}) == pytest.approx(0.8)
+
+
+def test_cosine_similarity_guards_nan() -> None:
+    a = np.array([1.0, 0.0], dtype=np.float32)
+    b = np.array([np.nan, 1.0], dtype=np.float32)
+    assert cosine_similarity(a, b) == 0.0
 
 
 def test_vault_pin_and_keys() -> None:

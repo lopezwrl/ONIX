@@ -150,6 +150,11 @@ def _start_brain_process(
 
     # Inject stored OAuth/API/mobile secrets from OS keyring if configured
     if not ephemeral_keys:
+        try:
+            from scripts.google_oauth_login import refresh_access_token
+            refresh_access_token(vault)
+        except Exception:
+            pass
         for env_key, vault_key in (
             ("GEMINI_API_KEY", "gemini_api_key"),
             ("EMAIL_OAUTH_TOKEN", "email_oauth_token"),

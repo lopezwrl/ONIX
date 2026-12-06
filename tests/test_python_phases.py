@@ -113,3 +113,13 @@ def test_piper_tts_missing_model_graceful(tmp_path: Path) -> None:
     tts = PiperTTS(model_path=tmp_path / "missing.onnx")
     assert tts.load() is False
     assert tts.speak("olá") is False
+
+
+def test_google_oauth_pkce_helper() -> None:
+    from scripts.google_oauth_login import SCOPE_PRESETS, build_pkce_pair
+
+    verifier, challenge = build_pkce_pair()
+    assert len(verifier) >= 40
+    assert len(challenge) >= 40
+    assert verifier != challenge
+    assert "gmail.readonly" in SCOPE_PRESETS["all"][0]

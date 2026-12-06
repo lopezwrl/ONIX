@@ -1,4 +1,4 @@
-"""Transparent 3D fragmented particle-orb widget with 30fps breathing and voice expansion."""
+"""Transparent OrbNest-style 3D nested particle orb widget (<=30fps, zero backdrop)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QPainter,
     QPaintEvent,
-    QRadialGradient,
 )
 from PyQt6.QtWidgets import QMenu, QMessageBox, QWidget
 
@@ -26,25 +25,39 @@ from python.ui.history_dialog import HistoryDialog
 from python.ui.pin_dialog import PinVerificationDialog
 from python.ui.states import STATE_VISUALS, OrbState
 
-PARTICLE_COUNT = 132
+TAU = 2.0 * math.pi
+PARTICLE_COUNT = 216
+MIN_DOT_RADIUS = 0.65
 GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
 
 
-def _build_fibonacci_sphere(count: int = PARTICLE_COUNT) -> list[tuple[float, float, float, float]]:
-    """Precompute unit-sphere coordinates and phase offsets for particles."""
-    pts: list[tuple[float, float, float, float]] = []
+def _dot_scale_for(size: float) -> float:
+    """OrbNest non-linear dot scaling so larger sizes read denser, not zoomed."""
+    if size <= 46:
+        return 0.40
+    if size <= 190:
+        return 0.40 + ((size - 46.0) / 144.0) * 0.60
+    if size <= 340:
+        return 1.00 + ((size - 190.0) / 150.0) * 0.55
+    return 1.55
+
+
+def _build_orbnest_points(count: int = PARTICLE_COUNT) -> list[tuple[float, float, float, float, bool]]:
+    """Precompute unit-sphere coordinates arranged in woven OrbNest rings + accent flags."""
+    pts: list[tuple[float, float, float, float, bool]] = []
     for i in range(count):
         y = 1.0 - (2.0 * (i + 0.5)) / count
         r = math.sqrt(max(0.0, 1.0 - y * y))
         theta = i * GOLDEN_ANGLE
         x = math.cos(theta) * r
         z = math.sin(theta) * r
-        seed = (i * 0.43) % (2.0 * math.pi)
-        pts.append((x, y, z, seed))
+        seed = (i * 0.37) % TAU
+        is_accent = (i % 5 == 0) or (abs(y) < 0.18 and i % 2 == 0)
+        pts.append((x, y, z, seed, is_accent))
     return pts
 
 
-SPHERE_POINTS = _build_fibonacci_sphere()
+ORBNEST_POINTS = _build_orbnest_points()
 
 
 def compute_orb_render_params(
@@ -58,33 +71,19 @@ def compute_orb_render_params(
     voice_boost = max(0.0, min(1.0, rms_level))
 
     if state in (OrbState.LISTENING, OrbState.SPEAKING):
-        scale = 0.68 + vis.breath_depth * breath + 0.34 * voice_boost
-        glow = min(1.0, vis.base_alpha * 0.72 + 0.38 * voice_boost + 0.08 * breath)
+        scale = 0.72 + vis.breath_depth * breath + 0.36 * voice_boost
+        glow = min(1.0, vis.base_alpha * 0.85 + 0.25 * voice_boost + 0.06 * breath)
     else:
-        # Even at rest/sleeping, voice RMS expands the particle sphere smoothly
-        mic_react = 0.28 * voice_boost if state == OrbState.SLEEPING else 0.06 * voice_boost
-        scale = 0.66 + vis.breath_depth * breath + mic_react
-        glow = min(1.0, vis.base_alpha * (0.82 + 0.18 * breath) + 0.30 * mic_react)
+        mic_react = 0.32 * voice_boost if state == OrbState.SLEEPING else 0.08 * voice_boost
+        scale = 0.70 + vis.breath_depth * breath + mic_react
+        glow = min(1.0, vis.base_alpha * (0.86 + 0.14 * breath) + 0.20 * mic_react)
 
     secondary_mix = breath if state == OrbState.THINKING else 0.35
     return scale, glow, secondary_mix
 
 
-def _lerp_rgb(
-    c1: tuple[int, int, int],
-    c2: tuple[int, int, int],
-    t: float,
-) -> tuple[int, int, int]:
-    t = max(0.0, min(1.0, t))
-    return (
-        int(c1[0] + (c2[0] - c1[0]) * t),
-        int(c1[1] + (c2[1] - c1[1]) * t),
-        int(c1[2] + (c2[2] - c1[2]) * t),
-    )
-
-
 class FloatingOrbWindow(QWidget):
-    """Frameless, always-on-top 3D particle orb widget."""
+    """Frameless, always-on-top OrbNest-style fragmented 3D particle orb."""
 
     state_requested = pyqtSignal(object)
     speaking_level_requested = pyqtSignal(float)
@@ -115,7 +114,7 @@ class FloatingOrbWindow(QWidget):
         self.max_fps: int = max(1, min(30, int(ui_cfg.get("max_fps", 30))))
         self.draggable: bool = bool(ui_cfg.get("draggable", True))
 
-        # Extra margin so voice-expanded particles never clip at widget border
+        # Box normalized with auto-fit headroom (~0.415 * size) so expanded particles never clip
         self.canvas_size: int = int(self.orb_size * 1.95)
         self.setFixedSize(self.canvas_size, self.canvas_size)
 
@@ -134,8 +133,8 @@ class FloatingOrbWindow(QWidget):
         self._rot_angle: float = 0.0
         self._last_tick: float = time.monotonic()
 
-        self._render_scale: float = 0.68
-        self._render_glow: float = 0.68
+        self._render_scale: float = 0.70
+        self._render_glow: float = 0.82
         self._render_mix: float = 0.35
         self._render_rms: float = 0.0
         self._last_render_key: tuple[Any, ...] | None = None
@@ -230,8 +229,8 @@ class FloatingOrbWindow(QWidget):
         elif not self._is_paused and self.mic_monitor is not None:
             rms = self.mic_monitor.get_level()
 
-        self._phase = (self._phase + dt * vis.breath_speed) % (2.0 * math.pi)
-        self._rot_angle = (self._rot_angle + dt * (vis.rot_speed + 1.4 * rms)) % (2.0 * math.pi)
+        self._phase = (self._phase + dt * vis.breath_speed) % TAU
+        self._rot_angle = (self._rot_angle + dt * (vis.rot_speed + 1.5 * rms)) % TAU
 
         scale, glow, mix = compute_orb_render_params(self._state, self._phase, rms)
         render_key = (
@@ -256,60 +255,66 @@ class FloatingOrbWindow(QWidget):
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
 
+        size = float(min(self.width(), self.height()))
         cx = self.width() / 2.0
         cy = self.height() / 2.0
-        base_radius = (self.orb_size / 2.0) * self._render_scale
         rms = self._render_rms
+
+        # Auto-fit radius inside box so rest + voice expansion stay neatly framed
+        sphere_radius = (0.31 * size) * self._render_scale
+        dot_scale = _dot_scale_for(size) * 1.35
+
         vis = STATE_VISUALS[self._state]
-        r, g, b = _lerp_rgb(vis.primary_rgb, vis.secondary_rgb, self._render_mix)
-
-        # Subtle dark-tinted backdrop glow so glowing dots pop on light or dark wallpapers
-        aura_r = min(self.width() / 2.0 - 2.0, base_radius * (1.42 + 0.18 * rms))
-        aura = QRadialGradient(cx, cy, aura_r)
-        aura.setColorAt(0.0, QColor(r, g, b, int(75 * self._render_glow)))
-        aura.setColorAt(0.55, QColor(10, 14, 24, int(52 * self._render_glow)))
-        aura.setColorAt(1.0, QColor(r, g, b, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(aura)
-        painter.drawEllipse(QPointF(cx, cy), aura_r, aura_r)
-
         cos_y = math.cos(self._rot_angle)
         sin_y = math.sin(self._rot_angle)
-        tilt = 0.30 * math.sin(self._phase * 0.45)
+        tilt = 0.28 * math.sin(self._phase * 0.45)
         cos_x = math.cos(tilt)
         sin_x = math.sin(tilt)
 
-        projected: list[tuple[float, float, float, float, float]] = []
-        for idx, (ux, uy, uz, seed) in enumerate(SPHERE_POINTS):
+        projected: list[tuple[float, float, float, float, float, bool]] = []
+        for ux, uy, uz, seed, is_accent in ORBNEST_POINTS:
             # Rotate Y then X
             rx = ux * cos_y + uz * sin_y
             rz1 = -ux * sin_y + uz * cos_y
             ry = uy * cos_x - rz1 * sin_x
             rz = uy * sin_x + rz1 * cos_x
 
-            # Rest breathing wave + dynamic voice burst expansion per particle
-            rest_wave = 0.045 * math.sin(self._phase * 2.0 + seed * 2.0)
-            voice_wave = (0.20 * rms) * (0.5 + 0.5 * math.sin(self._phase * 5.2 + seed * 3.0))
-            radial = base_radius * (1.0 + rest_wave + voice_wave)
+            # OrbNest nested harmonic loop wave: gentle at rest, radial burst when speaking
+            rest_wave = 0.055 * math.sin(self._phase * 1.8 + seed * 2.2)
+            voice_wave = (0.24 * rms) * (0.5 + 0.5 * math.sin(self._phase * 5.0 + seed * 3.1))
+            radial = sphere_radius * (1.0 + rest_wave + voice_wave)
 
             px = cx + rx * radial
             py = cy + ry * radial
-            depth = (rz + 1.0) * 0.5  # 0 (back) .. 1 (front)
-            projected.append((rz, px, py, depth, idx / PARTICLE_COUNT))
+
+            # Perspective depth factor [0..1]
+            depth = (rz + 1.0) * 0.5
+            depth_fade = 0.16 + 0.84 * (depth ** 1.45)
+            raw_r = dot_scale * (0.42 + 1.15 * depth) * (1.0 + 0.35 * rms)
+            raw_a = depth_fade * self._render_glow
+            projected.append((rz, px, py, raw_r, raw_a, is_accent))
 
         projected.sort(key=lambda item: item[0])
 
-        for _rz, px, py, depth, frac in projected:
-            fade = (0.22 + 0.78 * (depth ** 1.3)) * self._render_glow
-            if self._state == OrbState.THINKING:
-                pr, pg, pb = _lerp_rgb(vis.primary_rgb, vis.secondary_rgb, (frac + 0.5 * math.sin(self._phase)) % 1.0)
-            else:
-                pr, pg, pb = _lerp_rgb((r, g, b), vis.secondary_rgb, depth * 0.55 + 0.25 * rms)
+        dr_rgb = vis.dot_rgb
+        ac_rgb = vis.accent_rgb
+        for _rz, px, py, raw_r, raw_a, is_accent in projected:
+            if raw_r <= 0.05 or raw_a <= 0.004:
+                continue
 
-            dot_r = (0.95 + 2.35 * depth) * (1.0 + 0.45 * rms)
-            painter.setBrush(QColor(pr, pg, pb, max(18, min(255, int(255 * fade)))))
-            painter.drawEllipse(QPointF(px, py), dot_r, dot_r)
+            # OrbNest sub-pixel area compensation so back-face dots stay silky
+            dr = raw_r
+            da = min(1.0, raw_a)
+            if dr < MIN_DOT_RADIUS:
+                ratio = dr / MIN_DOT_RADIUS
+                da *= ratio * ratio
+                dr = MIN_DOT_RADIUS
+
+            rgb = ac_rgb if (is_accent or (rms > 0.25 and raw_r > dot_scale * 1.25)) else dr_rgb
+            painter.setBrush(QColor(rgb[0], rgb[1], rgb[2], max(8, min(255, int(255 * da)))))
+            painter.drawEllipse(QPointF(px, py), dr, dr)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

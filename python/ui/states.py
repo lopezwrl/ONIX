@@ -1,4 +1,4 @@
-"""Visual states and color palette for the 3D fragmented particle orb."""
+"""Visual states and OrbNest-inspired dot/accent palette for the 3D particle orb."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ class OrbState(str, Enum):
 @dataclass(frozen=True)
 class StateVisual:
     label_pt: str
-    primary_rgb: tuple[int, int, int]
-    secondary_rgb: tuple[int, int, int]
+    dot_rgb: tuple[int, int, int]
+    accent_rgb: tuple[int, int, int]
     base_alpha: float
     breath_speed: float
     breath_depth: float
@@ -29,56 +29,56 @@ class StateVisual:
 STATE_VISUALS: dict[OrbState, StateVisual] = {
     OrbState.SLEEPING: StateVisual(
         label_pt="Dormindo",
-        primary_rgb=(56, 189, 248),      # Azul claro suave
-        secondary_rgb=(37, 99, 235),     # Azul profundo
-        base_alpha=0.68,
-        breath_speed=1.8,
-        breath_depth=0.07,
-        rot_speed=0.45,
+        dot_rgb=(244, 241, 234),      # #F4F1EA (OrbNest clean off-white)
+        accent_rgb=(0, 212, 255),      # Ciano suave
+        base_alpha=0.82,
+        breath_speed=1.6,
+        breath_depth=0.06,
+        rot_speed=0.55,
     ),
     OrbState.LISTENING: StateVisual(
         label_pt="Ouvindo",
-        primary_rgb=(34, 197, 94),       # Verde vivo
-        secondary_rgb=(110, 231, 183),   # Menta brilhante
-        base_alpha=0.95,
-        breath_speed=2.6,
+        dot_rgb=(236, 253, 245),
+        accent_rgb=(0, 255, 163),      # Verde neon
+        base_alpha=0.98,
+        breath_speed=2.4,
         breath_depth=0.08,
-        rot_speed=0.95,
+        rot_speed=1.05,
     ),
     OrbState.THINKING: StateVisual(
         label_pt="Pensando",
-        primary_rgb=(168, 85, 247),      # Roxo
-        secondary_rgb=(250, 204, 21),    # Amarelo
-        base_alpha=0.95,
-        breath_speed=3.8,
-        breath_depth=0.10,
-        rot_speed=1.85,
+        dot_rgb=(245, 243, 255),
+        accent_rgb=(250, 204, 21),     # Amarelo/Roxo
+        base_alpha=0.96,
+        breath_speed=3.4,
+        breath_depth=0.09,
+        rot_speed=1.75,
     ),
     OrbState.SPEAKING: StateVisual(
         label_pt="Falando",
-        primary_rgb=(56, 189, 248),      # Ciano vibrante
-        secondary_rgb=(165, 243, 252),   # Brilho claro
-        base_alpha=0.98,
-        breath_speed=3.0,
+        dot_rgb=(244, 241, 234),
+        accent_rgb=(0, 255, 203),      # #00FFCB (OrbNest signature accent)
+        base_alpha=1.00,
+        breath_speed=2.8,
         breath_depth=0.08,
         rot_speed=1.25,
     ),
     OrbState.ERROR: StateVisual(
         label_pt="Erro",
-        primary_rgb=(239, 68, 68),       # Vermelho
-        secondary_rgb=(252, 165, 165),
-        base_alpha=0.95,
-        breath_speed=4.2,
+        dot_rgb=(254, 226, 226),
+        accent_rgb=(239, 68, 68),      # Vermelho
+        base_alpha=0.96,
+        breath_speed=4.0,
         breath_depth=0.09,
-        rot_speed=1.4,
+        rot_speed=1.40,
     ),
     OrbState.OFFLINE: StateVisual(
         label_pt="Offline",
-        primary_rgb=(156, 163, 175),     # Cinza
-        secondary_rgb=(107, 114, 128),
-        base_alpha=0.60,
-        breath_speed=1.1,
+        dot_rgb=(180, 185, 194),
+        accent_rgb=(107, 114, 128),    # Cinza
+        base_alpha=0.58,
+        breath_speed=1.0,
         breath_depth=0.04,
-        rot_speed=0.22,
+        rot_speed=0.25,
     ),
 }

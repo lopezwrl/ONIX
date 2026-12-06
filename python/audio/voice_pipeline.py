@@ -356,12 +356,13 @@ class VoicePipeline:
                         (compute_normalized_rms(c, noise_floor=0.008, gain=8.0) for c in recent),
                         default=0.0,
                     )
-                    if peak_rms < 0.05:
+                    if peak_rms < 0.08:
                         logger.info("[WAKE_IGNORED] Energia muito baixa (rms=%.3f)", peak_rms)
                         self._preroll.clear()
+                        self.vosk.reset_wake()
                         continue
                     logger.info("[WAKE] Palavra de ativação detectada (rms=%.3f)", peak_rms)
-                    self._activate_listening(include_preroll=True)
+                    self._activate_listening(include_preroll=False)
             except Exception as exc:
                 logger.exception("[PIPELINE_ERROR] %s", exc)
                 self.on_state(OrbState.ERROR)

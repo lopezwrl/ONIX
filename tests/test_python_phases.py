@@ -52,6 +52,16 @@ def test_cosine_similarity_guards_nan() -> None:
     assert cosine_similarity(a, b) == 0.0
 
 
+def test_extract_voiced_audio_strips_long_silence() -> None:
+    sr = 16000
+    silence = np.zeros(sr * 3, dtype=np.float32)
+    speech = 0.25 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr, dtype=np.float32) / sr)
+    combined = np.concatenate([silence, speech, silence])
+    voiced = SpeakerVerifier._extract_voiced_audio(combined, sr)
+    assert voiced.size < combined.size * 0.4
+    assert voiced.size >= int(0.8 * sr)
+
+
 def test_vault_pin_and_keys() -> None:
     vault = SecretVault(backend=_MemoryBackend())
     k1 = vault.get_or_create_key("sqlite_db_key")

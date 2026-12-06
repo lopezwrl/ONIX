@@ -86,12 +86,31 @@ class SpeakerVerifier:
         self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
         return True
 
+    @staticmethod
+    def _extract_voiced_audio(audio_float32: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Keep only active speech frames so long silences don't dilute the voiceprint."""
+        samples = np.asarray(audio_float32, dtype=np.float32)
+        frame_len = max(160, int(0.02 * sample_rate))  # 20ms frames
+        total_frames = samples.size // frame_len
+        if total_frames == 0:
+            return samples
+        trimmed = samples[: total_frames * frame_len].reshape(total_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(np.square(trimmed), axis=1))
+        peak = float(np.max(frame_rms)) if frame_rms.size else 0.0
+        if peak <= 0.0:
+            return samples
+        thresh = max(0.008, peak * 0.18)
+        voiced = trimmed[frame_rms >= thresh]
+        if voiced.size < int(0.35 * sample_rate):
+            return samples
+        return voiced.reshape(-1)
+
     def extract_embedding(self, audio_float32: np.ndarray) -> np.ndarray:
         """Compute L2-normalized speaker embedding from 16kHz float32 mono audio."""
         if self._extractor is None:
             raise RuntimeError("Modelo ONNX de timbre não carregado.")
+        samples = self._extract_voiced_audio(audio_float32, self.sample_rate)
         min_samples = int(0.45 * self.sample_rate)
-        samples = audio_float32.astype(np.float32)
         if samples.size < min_samples:
             samples = np.pad(samples, (0, min_samples - samples.size), mode="constant")
         stream = self._extractor.create_stream()

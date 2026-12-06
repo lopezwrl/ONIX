@@ -108,28 +108,38 @@ class VoskEngine:
         return pcm16.tobytes()
 
     def process_wake_chunk(self, audio_float32: np.ndarray) -> str | None:
-        """Feed audio while sleeping. Returns 'emergency', 'wake', or None.
-        Uses full AcceptWaveform result (no noisy partial hits) so [unk] filters background noise.
-        """
+        """Feed audio while sleeping. Returns 'emergency', 'wake', or None."""
         if self._wake_rec is None:
             return None
         pcm = self._to_pcm16_bytes(audio_float32)
-        if not self._wake_rec.AcceptWaveform(pcm):
+        if self._wake_rec.AcceptWaveform(pcm):
+            payload = json.loads(self._wake_rec.Result())
+            text = normalize_pt(payload.get("text") or "")
+            self._last_partial_wake = ""
+            if not text:
+                return None
+            if self.emergency_phrase in text:
+                self._wake_rec.Reset()
+                return "emergency"
+            tokens = text.split()
+            for ww in self.wake_words:
+                if ww in tokens:
+                    self._wake_rec.Reset()
+                    return "wake"
             return None
 
-        payload = json.loads(self._wake_rec.Result())
-        text = normalize_pt(payload.get("text") or "")
-        self._last_partial_wake = ""
-        if not text:
+        # Fast wake response (~300ms) requiring 2 consecutive partials (gated by RMS in pipeline)
+        partial = normalize_pt(json.loads(self._wake_rec.PartialResult()).get("partial") or "")
+        if not partial or partial == "[unk]":
+            self._last_partial_wake = ""
             return None
-        if self.emergency_phrase in text:
+        tokens = partial.split()
+        hit_ww = next((ww for ww in self.wake_words if ww in tokens), "")
+        if hit_ww and hit_ww == self._last_partial_wake:
             self._wake_rec.Reset()
-            return "emergency"
-        tokens = text.split()
-        for ww in self.wake_words:
-            if ww in tokens:
-                self._wake_rec.Reset()
-                return "wake"
+            self._last_partial_wake = ""
+            return "wake"
+        self._last_partial_wake = hit_ww
         return None
 
     def start_command_capture(self) -> None:

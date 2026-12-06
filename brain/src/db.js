@@ -75,7 +75,29 @@ export class EncryptedDatabase {
         details_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
       );
+
+      CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
     `);
+  }
+
+  addNote(content) {
+    const info = this.db.prepare(`INSERT INTO notes (content) VALUES (?)`).run(String(content).trim());
+    this.logAudit("note_added", { noteId: info.lastInsertRowid });
+    return Number(info.lastInsertRowid);
+  }
+
+  listNotes(query = "", limit = 10) {
+    const q = String(query || "").trim();
+    if (q) {
+      return this.db
+        .prepare(`SELECT id, content, created_at FROM notes WHERE content LIKE ? ORDER BY id DESC LIMIT ?`)
+        .all(`%${q}%`, limit);
+    }
+    return this.db.prepare(`SELECT id, content, created_at FROM notes ORDER BY id DESC LIMIT ?`).all(limit);
   }
 
   logHeardCommand({ transcript, confidence = 0, speakerVerified = false, speakerScore = 0 }) {

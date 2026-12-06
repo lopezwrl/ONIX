@@ -285,6 +285,50 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(multiValid.valid, true);
     assert.equal(multiValid.isMulti, true);
 
+    // Notes, Timer, and Weather plugins
+    const noteAdd = await router.handleMessage({
+      id: "1o",
+      type: "command",
+      text: "anotar que comprar café amanhã",
+      speakerVerified: true,
+    });
+    assert.equal(noteAdd.status, "ok");
+    const noteList = await router.handleMessage({
+      id: "1p",
+      type: "command",
+      text: "o que eu anotei",
+      speakerVerified: true,
+    });
+    assert.equal(noteList.status, "ok");
+    assert.match(noteList.reply, /comprar café/);
+
+    const timerStart = await router.handleMessage({
+      id: "1q",
+      type: "command",
+      text: "marcar timer de 1 segundo",
+      speakerVerified: true,
+    });
+    assert.equal(timerStart.status, "ok");
+    await new Promise((r) => setTimeout(r, 1100));
+    const polled = await router.handleMessage({ id: "1r", type: "poll_notifications" });
+    assert.equal(polled.notifications.length, 1);
+    assert.match(polled.notifications[0], /timer de 1 segundo/);
+
+    router.fetchFn = async (url) => {
+      if (url.includes("geocoding-api")) {
+        return { ok: true, json: async () => ({ results: [{ name: "São Paulo", latitude: -23.5, longitude: -46.6 }] }) };
+      }
+      return { ok: true, json: async () => ({ current: { temperature_2m: 25, weather_code: 0 } }) };
+    };
+    const wxRes = await router.handleMessage({
+      id: "1s",
+      type: "command",
+      text: "como está o tempo em São Paulo",
+      speakerVerified: true,
+    });
+    assert.equal(wxRes.status, "ok");
+    assert.match(wxRes.reply, /25 graus/);
+
     const emailRes = await router.handleMessage({
       id: "1b",
       type: "command",

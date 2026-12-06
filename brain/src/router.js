@@ -36,6 +36,8 @@ export class CommandRouter {
     this.mobilePwaInfo = mobilePwaInfo;
     this.systemProfile = systemProfile;
     this.pendingRequests = new Map();
+    this.activeTimers = [];
+    this.notifications = [];
 
     this.integrationState = new Map([
       ["email", Boolean(config?.integrations?.email?.enabled)],
@@ -79,6 +81,11 @@ export class CommandRouter {
 
     if (type === "mobile_info") {
       return { id, status: "ok", info: this.mobilePwaInfo };
+    }
+
+    if (type === "poll_notifications") {
+      const alerts = this.notifications.splice(0, this.notifications.length);
+      return { id, status: "ok", notifications: alerts };
     }
 
     if (type === "toggle_integration") {
@@ -408,6 +415,9 @@ export class CommandRouter {
       dryRun: this.dryRun,
       telegramBot: this.telegramBot,
       systemProfile: this.systemProfile,
+      scheduleTimer: (seconds, label) => this._scheduleTimer(seconds, label),
+      cancelTimers: () => this._cancelTimers(),
+      getNextTimerRemainingSec: () => this._getNextTimerRemainingSec(),
       transcript: normalizeText(rawTranscript),
       rawTranscript,
       matchedPhrase,
@@ -442,5 +452,26 @@ export class CommandRouter {
       });
       return { id, status: "error", reply: `Erro ao executar ${plugin.name}: ${err.message}` };
     }
+  }
+
+  _scheduleTimer(seconds, label) {
+    const dueAt = Date.now() + seconds * 1000;
+    const handle = setTimeout(() => {
+      this.notifications.push(`Atenção! Seu timer de ${label} terminou.`);
+      this.activeTimers = this.activeTimers.filter((t) => t.handle !== handle);
+    }, seconds * 1000);
+    if (typeof handle.unref === "function") handle.unref();
+    this.activeTimers.push({ dueAt, label, handle });
+  }
+
+  _cancelTimers() {
+    for (const t of this.activeTimers) clearTimeout(t.handle);
+    this.activeTimers = [];
+  }
+
+  _getNextTimerRemainingSec() {
+    if (!this.activeTimers.length) return null;
+    const nextDue = Math.min(...this.activeTimers.map((t) => t.dueAt));
+    return Math.max(0, Math.ceil((nextDue - Date.now()) / 1000));
   }
 }

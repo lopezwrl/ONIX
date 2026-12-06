@@ -418,8 +418,17 @@ class VoicePipeline:
         self.vosk.reset_wake()
 
     def _run(self) -> None:
+        last_notif_poll = 0.0
         while not self._stop_event.is_set():
             try:
+                now = time.monotonic()
+                if now - last_notif_poll >= 1.5 and self.brain.is_connected:
+                    last_notif_poll = now
+                    resp = self.brain.request({"type": "poll_notifications"}, timeout=1.5)
+                    for alert in resp.get("notifications") or []:
+                        play_listening_chime()
+                        self._speak(str(alert), final_state=OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING)
+
                 if self._continuous_mode.is_set():
                     self.on_state(OrbState.LISTENING)
                     text, conf, audio = self._listen_utterance(

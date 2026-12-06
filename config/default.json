@@ -75,7 +75,7 @@
   "integrations": {
     "gemini": {
       "enabled": true,
-      "model": "gemini-2.5-flash"
+      "model": "auto"
     },
     "gemini_cli": {
       "enabled": true,

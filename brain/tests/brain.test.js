@@ -227,7 +227,7 @@ test("Gemini schema validation blocks non-allowlisted actions and logs egress", 
     });
     assert.equal(offlineRes.status, "offline");
 
-    // 404 model auto-discovery fallback
+    // Auto mode + 404/429 fallback to next available text model
     resetGeminiModelCache();
     let calls = 0;
     const fallbackFetch = async (url) => {
@@ -236,12 +236,18 @@ test("Gemini schema validation blocks non-allowlisted actions and logs egress", 
         return {
           ok: true,
           json: async () => ({
-            models: [{ name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] }],
+            models: [
+              { name: "models/gemini-2.5-flash-preview-tts", supportedGenerationMethods: ["generateContent"] },
+              { name: "models/gemma-3-4b-it", supportedGenerationMethods: ["generateContent"] },
+            ],
           }),
         };
       }
-      if (url.includes("gemini-2.5-flash")) {
+      if (url.includes("gemini-flash-latest")) {
         return { ok: false, status: 404 };
+      }
+      if (url.includes("gemini-flash-lite-latest")) {
+        return { ok: false, status: 429 };
       }
       return {
         ok: true,
@@ -266,7 +272,7 @@ test("Gemini schema validation blocks non-allowlisted actions and logs egress", 
     });
     assert.equal(fallbackRes.status, "ok");
     assert.equal(fallbackRes.action.pluginName, "answer");
-    assert.equal(calls, 3);
+    assert.equal(calls, 4);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

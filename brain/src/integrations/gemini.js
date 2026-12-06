@@ -1,19 +1,34 @@
 import { validateStructuredAction } from "../schema.js";
 
 let cachedResolvedModel = null;
+let cachedCatalog = null;
 
 function isTextGenerateModel(name) {
   const lower = name.toLowerCase();
-  const excluded = ["-image", "-tts", "-audio", "-live", "-robotics", "-computer", "embedding", "imagen", "veo"];
-  return lower.includes("gemini") && !excluded.some((tag) => lower.includes(tag));
+  const excluded = [
+    "-image",
+    "-tts",
+    "-audio",
+    "-live",
+    "-robotics",
+    "-computer",
+    "embedding",
+    "imagen",
+    "veo",
+    "aqa",
+  ];
+  return (lower.includes("gemini") || lower.includes("gemma")) && !excluded.some((tag) => lower.includes(tag));
 }
 
-async function discoverFlashModels(apiKey, fetchFn, egressLogger) {
+async function discoverTextModels(apiKey, fetchFn, egressLogger) {
+  if (Array.isArray(cachedCatalog) && cachedCatalog.length > 0) {
+    return cachedCatalog;
+  }
   const listUrl = "https://generativelanguage.googleapis.com/v1beta/models";
   egressLogger.log({
     destination: listUrl,
     category: "gemini_api_models",
-    summary: "Descoberta automática de modelo Gemini de texto disponível",
+    summary: "Descoberta automática (modo auto) de modelos Gemini gratuitos disponíveis",
     authorizedByVoice: false,
   });
   const res = await fetchFn(listUrl, {
@@ -28,12 +43,19 @@ async function discoverFlashModels(apiKey, fetchFn, egressLogger) {
     .map((m) => String(m.name || "").replace(/^models\//, ""))
     .filter((n) => n && isTextGenerateModel(n));
 
-  return [
-    ...candidates.filter((n) => n === "gemini-2.5-flash" || n === "gemini-2.0-flash" || n === "gemini-flash-latest"),
-    ...candidates.filter((n) => n.includes("flash") && !n.includes("lite") && !n.includes("8b")),
-    ...candidates.filter((n) => n.includes("flash")),
+  const ranked = [
+    ...candidates.filter((n) => n === "gemini-flash-latest" || n === "gemini-flash-lite-latest"),
+    ...candidates.filter((n) => n.includes("flash-lite")),
+    ...candidates.filter((n) => n.includes("flash") && !n.includes("lite")),
+    ...candidates.filter((n) => n.includes("gemini") && !n.includes("pro")),
+    ...candidates.filter((n) => n.includes("gemma")),
     ...candidates,
   ].filter((v, i, a) => a.indexOf(v) === i);
+
+  if (ranked.length > 0) {
+    cachedCatalog = ranked;
+  }
+  return ranked;
 }
 
 function extractJsonObject(rawText) {
@@ -48,8 +70,8 @@ function extractJsonObject(rawText) {
 }
 
 /**
- * Gemini API integration (online-only). Never sends emails or history
- * unless explicitly authorized by voice.
+ * Gemini API integration with "auto" model discovery and automatic fallback
+ * across free-tier models on 400/404/429/500/503.
  */
 export async function interpretWithGemini({
   transcript,
@@ -116,46 +138,66 @@ export async function interpretWithGemini({
   };
 
   try {
-    let model = cachedResolvedModel || gemCfg.model || "gemini-2.5-flash";
-    let res = await callGenerate(model, true);
+    const configured = String(gemCfg.model || "auto").trim();
+    const initialList = [];
+    if (cachedResolvedModel) initialList.push(cachedResolvedModel);
+    if (configured && configured !== "auto") {
+      initialList.push(configured);
+    } else {
+      initialList.push("gemini-flash-latest", "gemini-flash-lite-latest");
+    }
 
-    if (res.status === 404 || res.status === 400) {
-      if (res.status === 400) {
-        const retryNoMime = await callGenerate(model, false);
-        if (retryNoMime.ok) res = retryNoMime;
+    const tried = new Set();
+    let res = null;
+    let activeModel = initialList[0];
+
+    const tryModel = async (targetModel) => {
+      if (!targetModel || tried.has(targetModel)) return null;
+      tried.add(targetModel);
+      activeModel = targetModel;
+      let r = await callGenerate(targetModel, true);
+      if (r.status === 400) {
+        const plain = await callGenerate(targetModel, false);
+        if (plain.ok) r = plain;
       }
-      if (!res.ok) {
-        const candidates = await discoverFlashModels(apiKey, fetchFn, egressLogger);
-        for (const cand of candidates.slice(0, 4)) {
-          if (cand === model) continue;
-          const candRes = await callGenerate(cand, true);
-          if (candRes.ok) {
-            model = cand;
-            cachedResolvedModel = cand;
-            res = candRes;
-            break;
-          }
-          if (candRes.status === 400) {
-            const candPlain = await callGenerate(cand, false);
-            if (candPlain.ok) {
-              model = cand;
-              cachedResolvedModel = cand;
-              res = candPlain;
-              break;
-            }
-          }
-          res = candRes;
+      return r;
+    };
+
+    for (const m of initialList) {
+      const r = await tryModel(m);
+      if (r) res = r;
+      if (res && res.ok) {
+        cachedResolvedModel = m;
+        break;
+      }
+      if (res && ![400, 404, 429, 500, 503].includes(res.status)) {
+        break;
+      }
+    }
+
+    if (!res || (!res.ok && [400, 404, 429, 500, 503].includes(res.status))) {
+      const discovered = await discoverTextModels(apiKey, fetchFn, egressLogger);
+      for (const cand of discovered.slice(0, 6)) {
+        const r = await tryModel(cand);
+        if (r) res = r;
+        if (res && res.ok) {
+          cachedResolvedModel = cand;
+          break;
+        }
+        if (res && ![400, 404, 429, 500, 503].includes(res.status)) {
+          break;
         }
       }
     }
 
-    if (!res.ok) {
+    if (!res || !res.ok) {
+      const status = res ? res.status : 500;
       let detail = "";
       try {
-        detail = typeof res.text === "function" ? (await res.text()).slice(0, 220) : "";
+        detail = res && typeof res.text === "function" ? (await res.text()).slice(0, 220) : "";
       } catch {}
-      console.error(`[gemini] HTTP ${res.status} (${model}): ${detail}`);
-      return { status: "error", reply: `Gemini retornou erro HTTP ${res.status}.` };
+      console.error(`[gemini] HTTP ${status} (${activeModel}): ${detail}`);
+      return { status: "error", reply: `Gemini retornou erro HTTP ${status}.` };
     }
 
     const data = await res.json();
@@ -177,4 +219,5 @@ export async function interpretWithGemini({
 
 export function resetGeminiModelCache() {
   cachedResolvedModel = null;
+  cachedCatalog = null;
 }

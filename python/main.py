@@ -186,6 +186,22 @@ def _start_brain_process(
         return None, session_token
 
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    if sys.platform == "win32":
+        port = int(config.get("bridge", {}).get("port", 8765))
+        cleanup_ps = (
+            f"Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | "
+            "ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; "
+            "if ($p -and $p.ProcessName -eq 'node') { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }"
+        )
+        try:
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", cleanup_ps],
+                creationflags=flags,
+                timeout=3.0,
+                check=False,
+            )
+        except Exception:
+            pass
     proc = subprocess.Popen(
         ["node", str(server_js)],
         cwd=str(ROOT_DIR / "brain"),
@@ -356,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_token=session_token,
             )
             if not args.no_brain:
-                client.connect(timeout=2.5)
+                client.connect(timeout=8.0)
             state["brain_proc"] = brain_proc
             state["brain_client"] = client
             return brain_proc, client

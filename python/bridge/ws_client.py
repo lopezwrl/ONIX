@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -26,20 +27,24 @@ class BrainClient:
     def connect(self, timeout: float = 3.0) -> bool:
         from websockets.sync.client import connect
 
-        with self._lock:
-            if self._ws is not None:
-                return True
-            try:
-                self._ws = connect(
-                    self.url,
-                    additional_headers={"X-Session-Token": self.session_token},
-                    open_timeout=timeout,
-                    close_timeout=2.0,
-                )
-                return True
-            except Exception:
-                self._ws = None
+        deadline = time.monotonic() + max(0.5, timeout)
+        while True:
+            with self._lock:
+                if self._ws is not None:
+                    return True
+                try:
+                    self._ws = connect(
+                        self.url,
+                        additional_headers={"X-Session-Token": self.session_token},
+                        open_timeout=min(2.0, max(0.5, timeout)),
+                        close_timeout=2.0,
+                    )
+                    return True
+                except Exception:
+                    self._ws = None
+            if time.monotonic() >= deadline:
                 return False
+            time.sleep(0.25)
 
     def close(self) -> None:
         with self._lock:

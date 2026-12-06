@@ -8,7 +8,7 @@ import WebSocket from "ws";
 import { EncryptedDatabase } from "../src/db.js";
 import { EgressLogger } from "../src/egress_log.js";
 import { buildOAuthPkceRequest } from "../src/integrations/email_oauth.js";
-import { interpretWithGemini } from "../src/integrations/gemini.js";
+import { interpretWithGemini, resetGeminiModelCache } from "../src/integrations/gemini.js";
 import { interpretWithLocalLLM } from "../src/integrations/local_llm.js";
 import { fetchTikTokAccountSummary } from "../src/integrations/tiktok_api.js";
 import { loadPlugins } from "../src/plugins_loader.js";
@@ -226,6 +226,47 @@ test("Gemini schema validation blocks non-allowlisted actions and logs egress", 
       },
     });
     assert.equal(offlineRes.status, "offline");
+
+    // 404 model auto-discovery fallback
+    resetGeminiModelCache();
+    let calls = 0;
+    const fallbackFetch = async (url) => {
+      calls += 1;
+      if (url.endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            models: [{ name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] }],
+          }),
+        };
+      }
+      if (url.includes("gemini-2.5-flash")) {
+        return { ok: false, status: 404 };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ pluginName: "answer", args: { text: "Tudo ótimo!" }, reply: "Tudo ótimo!" }) }],
+              },
+            },
+          ],
+        }),
+      };
+    };
+    const fallbackRes = await interpretWithGemini({
+      transcript: "tudo bem",
+      config: CONFIG,
+      pluginRegistry: registry,
+      egressLogger: egress,
+      apiKey: "fake-key",
+      fetchFn: fallbackFetch,
+    });
+    assert.equal(fallbackRes.status, "ok");
+    assert.equal(fallbackRes.action.pluginName, "answer");
+    assert.equal(calls, 3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 
@@ -57,6 +58,12 @@ class _PinBridge(QObject):
         self.prompt_needed.emit(summary, challenge)
         self._done.wait(timeout=120.0)
         return self._result
+
+
+class _InitBridge(QObject):
+    """Marshals background startup completion onto the Qt GUI thread."""
+
+    ready = pyqtSignal(object)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -211,99 +218,23 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
 
     vault = SecretVault()
-    brain_proc: subprocess.Popen[bytes] | None = None
-    session_token = os.environ.get("ASSISTENTE_SESSION_TOKEN", "")
-
-    if not args.no_brain:
-        brain_proc, session_token = _start_brain_process(
-            config,
-            vault,
-            ephemeral_keys=args.ephemeral_keys,
-        )
-
-    bridge_cfg = config.get("bridge", {})
-    brain_client = BrainClient(
-        host=str(bridge_cfg.get("host", "127.0.0.1")),
-        port=int(bridge_cfg.get("port", 8765)),
-        session_token=session_token,
-    )
-    if not args.no_brain:
-        brain_client.connect(timeout=2.5)
-
-    mic_monitor: MicMonitor | None = None
-    mic_ok = True
-    if not args.no_mic:
-        audio_cfg = config.get("audio", {})
-        mic_monitor = MicMonitor(
-            sample_rate=int(audio_cfg.get("sample_rate", 16000)),
-            block_size=int(audio_cfg.get("block_size", 512)),
-            smoothing=float(audio_cfg.get("rms_smoothing", 0.25)),
-            gain=float(audio_cfg.get("rms_gain", 8.0)),
-            noise_floor=float(audio_cfg.get("noise_floor", 0.005)),
-            device=audio_cfg.get("device"),
-        )
-        mic_ok = mic_monitor.start()
-
-    stt_cfg = config.get("stt", {})
-    vosk_engine = VoskEngine(
-        model_path=ROOT_DIR / str(stt_cfg.get("vosk_model_path", "models/vosk-model-small-pt-0.3")),
-        sample_rate=int(config.get("audio", {}).get("sample_rate", 16000)),
-        wake_word=str(stt_cfg.get("wake_word", "computador")),
-        wake_words=list(stt_cfg.get("wake_words", ["computador", "assistente"])),
-        emergency_phrase=str(stt_cfg.get("emergency_phrase", "silêncio total")),
-        openwakeword_model_path=stt_cfg.get("openwakeword_model_path") or None,
-    )
-
-    vp_cfg = config.get("voiceprint", {})
-    verifier = SpeakerVerifier(
-        onnx_model_path=ROOT_DIR / str(vp_cfg.get("onnx_model_path", "")),
-        store_path=ROOT_DIR / str(vp_cfg.get("store_path", "data/voiceprint.enc")),
-        threshold=float(vp_cfg.get("similarity_threshold", 0.65)),
-        sample_rate=int(config.get("audio", {}).get("sample_rate", 16000)),
-        vault=vault,
-    )
-
-    tts_cfg = config.get("tts", {})
-    tts = PiperTTS(
-        model_path=ROOT_DIR / str(tts_cfg.get("piper_model_path", "")),
-        config_path=ROOT_DIR / str(tts_cfg.get("piper_config_path", "")),
-        speaker_id=int(tts_cfg.get("speaker_id", 0)),
-        length_scale=float(tts_cfg.get("length_scale", 1.0)),
-    )
-
-    whisper_engine: WhisperEngine | None = None
-    if bool(stt_cfg.get("whisper_enabled", True)):
-        whisper_engine = WhisperEngine(
-            model_size=str(stt_cfg.get("whisper_model", "base")),
-            download_root=ROOT_DIR / str(stt_cfg.get("whisper_dir", "models/whisper")),
-        )
-
-    if not args.no_models:
-        vosk_engine.load()
-        if whisper_engine is not None:
-            whisper_engine.load()
-        if not args.ephemeral_keys:
-            verifier.load()
-        elif verifier.model_available:
-            # Load ONNX extractor without accessing OS keyring during ephemeral RAM tests
-            import sherpa_onnx
-            cfg_vp = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                model=str(verifier.onnx_model_path),
-                num_threads=1,
-                debug=False,
-                provider="cpu",
-            )
-            if cfg_vp.validate():
-                verifier._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg_vp)
-        tts.load()
-
-    pipeline: VoicePipeline | None = None
+    state: dict[str, object] = {
+        "brain_proc": None,
+        "brain_client": None,
+        "mic_monitor": None,
+        "pipeline": None,
+        "shutting_down": False,
+    }
 
     def quit_app() -> None:
+        state["shutting_down"] = True
+        brain_proc = state["brain_proc"]
+        brain_client = state["brain_client"]
+        pipeline = state["pipeline"]
         if args.print_ram:
             py_ws, py_priv = get_process_ram_mb()
             node_ws, node_priv = (0.0, 0.0)
-            if brain_proc is not None and brain_proc.poll() is None:
+            if isinstance(brain_proc, subprocess.Popen) and brain_proc.poll() is None:
                 node_ws, node_priv = get_process_ram_mb(brain_proc.pid)
             total_ws = py_ws + node_ws
             total_priv = py_priv + node_priv
@@ -313,9 +244,10 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
         if pipeline is not None:
-            pipeline.stop()
-        brain_client.close()
-        if brain_proc is not None and brain_proc.poll() is None:
+            pipeline.stop()  # type: ignore[union-attr]
+        if brain_client is not None:
+            brain_client.close()  # type: ignore[union-attr]
+        if isinstance(brain_proc, subprocess.Popen) and brain_proc.poll() is None:
             brain_proc.terminate()
             try:
                 brain_proc.wait(timeout=2.0)
@@ -327,42 +259,21 @@ def main(argv: list[str] | None = None) -> int:
 
     orb = FloatingOrbWindow(
         config=config,
-        mic_monitor=mic_monitor,
-        brain_client=brain_client if not args.no_brain else None,
+        mic_monitor=None,
+        brain_client=None,
         on_quit=quit_app,
     )
-    initial_state = OrbState(args.state)
-    if not mic_ok and initial_state == OrbState.SLEEPING:
-        initial_state = OrbState.ERROR
-    orb.set_state(initial_state)
-
+    orb.set_state(
+        OrbState.THINKING if (not args.no_models or not args.no_brain) else OrbState(args.state)
+    )
     pin_bridge = _PinBridge(orb)
-    if not args.no_models and not args.no_mic:
-        pipeline = VoicePipeline(
-            config=config,
-            mic_monitor=mic_monitor,
-            vosk_engine=vosk_engine,
-            speaker_verifier=verifier,
-            tts=tts,
-            brain_client=brain_client,
-            vault=vault,
-            on_state=lambda st: orb.state_requested.emit(st),
-            on_speaking_level=lambda lvl: orb.speaking_level_requested.emit(lvl),
-            on_emergency_pause=lambda: orb.pause_requested.emit(),
-            request_pin=pin_bridge.request_pin,
-            on_quit_app=lambda: orb.quit_requested.emit(),
-            whisper_engine=whisper_engine,
-        )
-        orb.quit_requested.connect(quit_app)
-        orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
-        orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
-        orb.continuous_mode_toggled.connect(pipeline.set_continuous_mode)
-        pipeline.start()
+    init_bridge = _InitBridge()
 
     hotkey_combo = str(config.get("ui", {}).get("emergency_hotkey", "Ctrl+Alt+Shift+K"))
 
     def emergency_kill() -> None:
-        if brain_proc is not None and brain_proc.poll() is None:
+        brain_proc = state["brain_proc"]
+        if isinstance(brain_proc, subprocess.Popen) and brain_proc.poll() is None:
             brain_proc.kill()
         os._exit(0)
 
@@ -375,12 +286,172 @@ def main(argv: list[str] | None = None) -> int:
     if args.auto_exit > 0:
         QTimer.singleShot(int(args.auto_exit * 1000), quit_app)
 
+    # Show the orb immediately so startup feels instant while models load in background
     orb.show()
+
+    def _on_init_ready(result: dict[str, object]) -> None:
+        if state["shutting_down"]:
+            return
+        mic_monitor = result.get("mic_monitor")
+        brain_client = result.get("brain_client")
+        mic_ok = bool(result.get("mic_ok", True))
+
+        orb.mic_monitor = mic_monitor  # type: ignore[assignment]
+        orb.brain_client = brain_client
+
+        initial_state = OrbState(args.state)
+        if not mic_ok and initial_state == OrbState.SLEEPING:
+            initial_state = OrbState.ERROR
+        orb.set_state(initial_state)
+
+        vosk_engine = result.get("vosk_engine")
+        verifier = result.get("verifier")
+        tts = result.get("tts")
+        whisper_engine = result.get("whisper_engine")
+
+        if not args.no_models and not args.no_mic and vosk_engine and verifier and tts:
+            pipeline = VoicePipeline(
+                config=config,
+                mic_monitor=mic_monitor,  # type: ignore[arg-type]
+                vosk_engine=vosk_engine,  # type: ignore[arg-type]
+                speaker_verifier=verifier,  # type: ignore[arg-type]
+                tts=tts,  # type: ignore[arg-type]
+                brain_client=brain_client,  # type: ignore[arg-type]
+                vault=vault,
+                on_state=lambda st: orb.state_requested.emit(st),
+                on_speaking_level=lambda lvl: orb.speaking_level_requested.emit(lvl),
+                on_emergency_pause=lambda: orb.pause_requested.emit(),
+                request_pin=pin_bridge.request_pin,
+                on_quit_app=lambda: orb.quit_requested.emit(),
+                whisper_engine=whisper_engine,  # type: ignore[arg-type]
+            )
+            state["pipeline"] = pipeline
+            orb.quit_requested.connect(quit_app)
+            orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
+            orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
+            orb.continuous_mode_toggled.connect(pipeline.set_continuous_mode)
+            pipeline.start()
+
+    init_bridge.ready.connect(_on_init_ready)
+
+    def _bootstrap_worker() -> None:
+        bridge_cfg = config.get("bridge", {})
+        stt_cfg = config.get("stt", {})
+        vp_cfg = config.get("voiceprint", {})
+        tts_cfg = config.get("tts", {})
+        audio_cfg = config.get("audio", {})
+
+        def start_brain() -> tuple[subprocess.Popen[bytes] | None, BrainClient]:
+            session_token = os.environ.get("ASSISTENTE_SESSION_TOKEN", "")
+            brain_proc: subprocess.Popen[bytes] | None = None
+            if not args.no_brain:
+                brain_proc, session_token = _start_brain_process(
+                    config,
+                    vault,
+                    ephemeral_keys=args.ephemeral_keys,
+                )
+            client = BrainClient(
+                host=str(bridge_cfg.get("host", "127.0.0.1")),
+                port=int(bridge_cfg.get("port", 8765)),
+                session_token=session_token,
+            )
+            if not args.no_brain:
+                client.connect(timeout=2.5)
+            state["brain_proc"] = brain_proc
+            state["brain_client"] = client
+            return brain_proc, client
+
+        def start_mic() -> tuple[MicMonitor | None, bool]:
+            if args.no_mic:
+                return None, True
+            monitor = MicMonitor(
+                sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+                block_size=int(audio_cfg.get("block_size", 512)),
+                smoothing=float(audio_cfg.get("rms_smoothing", 0.25)),
+                gain=float(audio_cfg.get("rms_gain", 8.0)),
+                noise_floor=float(audio_cfg.get("noise_floor", 0.005)),
+                device=audio_cfg.get("device"),
+            )
+            ok = monitor.start()
+            state["mic_monitor"] = monitor
+            return monitor, ok
+
+        vosk_engine = VoskEngine(
+            model_path=ROOT_DIR / str(stt_cfg.get("vosk_model_path", "models/vosk-model-small-pt-0.3")),
+            sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+            wake_word=str(stt_cfg.get("wake_word", "computador")),
+            wake_words=list(stt_cfg.get("wake_words", ["computador", "assistente"])),
+            emergency_phrase=str(stt_cfg.get("emergency_phrase", "silêncio total")),
+            openwakeword_model_path=stt_cfg.get("openwakeword_model_path") or None,
+        )
+        verifier = SpeakerVerifier(
+            onnx_model_path=ROOT_DIR / str(vp_cfg.get("onnx_model_path", "")),
+            store_path=ROOT_DIR / str(vp_cfg.get("store_path", "data/voiceprint.enc")),
+            threshold=float(vp_cfg.get("similarity_threshold", 0.65)),
+            sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+            vault=vault,
+        )
+        tts = PiperTTS(
+            model_path=ROOT_DIR / str(tts_cfg.get("piper_model_path", "")),
+            config_path=ROOT_DIR / str(tts_cfg.get("piper_config_path", "")),
+            speaker_id=int(tts_cfg.get("speaker_id", 0)),
+            length_scale=float(tts_cfg.get("length_scale", 1.0)),
+        )
+        whisper_engine: WhisperEngine | None = None
+        if bool(stt_cfg.get("whisper_enabled", True)):
+            whisper_engine = WhisperEngine(
+                model_size=str(stt_cfg.get("whisper_model", "base")),
+                download_root=ROOT_DIR / str(stt_cfg.get("whisper_dir", "models/whisper")),
+            )
+
+        def load_verifier() -> None:
+            if not args.ephemeral_keys:
+                verifier.load()
+            elif verifier.model_available:
+                import sherpa_onnx
+                cfg_vp = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                    model=str(verifier.onnx_model_path),
+                    num_threads=1,
+                    debug=False,
+                    provider="cpu",
+                )
+                if cfg_vp.validate():
+                    verifier._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg_vp)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_brain = pool.submit(start_brain)
+            f_mic = pool.submit(start_mic)
+            f_models = []
+            if not args.no_models:
+                f_models.append(pool.submit(vosk_engine.load))
+                if whisper_engine is not None:
+                    f_models.append(pool.submit(whisper_engine.load))
+                f_models.append(pool.submit(load_verifier))
+                f_models.append(pool.submit(tts.load))
+            _, brain_client = f_brain.result()
+            mic_monitor, mic_ok = f_mic.result()
+            for fm in f_models:
+                fm.result()
+
+        init_bridge.ready.emit({
+            "brain_client": brain_client,
+            "mic_monitor": mic_monitor,
+            "mic_ok": mic_ok,
+            "vosk_engine": vosk_engine,
+            "verifier": verifier,
+            "tts": tts,
+            "whisper_engine": whisper_engine,
+        })
+
+    threading.Thread(target=_bootstrap_worker, name="onix-bootstrap", daemon=True).start()
+
     exit_code = app.exec()
-    if pipeline is not None:
-        pipeline.stop()
-    brain_client.close()
-    if brain_proc is not None and brain_proc.poll() is None:
+    if state["pipeline"] is not None:
+        state["pipeline"].stop()  # type: ignore[union-attr]
+    if state["brain_client"] is not None:
+        state["brain_client"].close()  # type: ignore[union-attr]
+    brain_proc = state["brain_proc"]
+    if isinstance(brain_proc, subprocess.Popen) and brain_proc.poll() is None:
         brain_proc.terminate()
     hotkey_filter.unregister()
     orb.cleanup()

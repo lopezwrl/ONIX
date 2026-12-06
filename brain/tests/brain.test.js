@@ -152,6 +152,18 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(browserRes.status, "ok");
     assert.match(browserRes.reply, /github/);
 
+    // Phonetic PT-BR STT correction ("abrir de meio" / "abre de maio" -> gmail)
+    const gmailPhoneticRes = await router.handleMessage({
+      id: "1d2",
+      type: "command",
+      text: "ônix abrir de maio",
+      confidence: 0.85,
+      speakerVerified: true,
+      speakerScore: 0.82,
+    });
+    assert.equal(gmailPhoneticRes.status, "ok");
+    assert.match(gmailPhoneticRes.reply, /gmail/i);
+
     const summaryRes = await router.handleMessage({
       id: "1e",
       type: "command",

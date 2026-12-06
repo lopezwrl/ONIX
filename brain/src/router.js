@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { matchPluginByPhrase } from "./plugins_loader.js";
+import { fixPhoneticStt, matchPluginByPhrase } from "./plugins_loader.js";
 import { interpretWithGemini } from "./integrations/gemini.js";
 import { interpretWithLocalLLM } from "./integrations/local_llm.js";
 import { generateChallengePhrase, normalizeText } from "./security.js";
@@ -160,8 +160,9 @@ export class CommandRouter {
 
     this.security.recordSuccess();
 
-    // 1. Local allowlisted plugins first (100% offline)
-    const match = matchPluginByPhrase(text, this.pluginRegistry);
+    // 1. Local allowlisted plugins first (100% offline, with PT-BR phonetic fix)
+    const cleanText = fixPhoneticStt(text);
+    const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
     if (match) {
       return this._dispatchPlugin({
         id,
@@ -169,14 +170,14 @@ export class CommandRouter {
         plugin: match.plugin,
         args: {},
         matchedPhrase: match.matchedPhrase,
-        rawTranscript: text,
+        rawTranscript: cleanText,
       });
     }
 
     // 2. Free-form online Gemini API (if enabled AND key configured)
     if (this.isIntegrationEnabled("gemini") && process.env.GEMINI_API_KEY) {
       const gem = await interpretWithGemini({
-        transcript: text,
+        transcript: cleanText,
         config: { ...this.config, integrations: { ...this.config.integrations, gemini: { ...this.config?.integrations?.gemini, enabled: true } } },
         pluginRegistry: this.pluginRegistry,
         egressLogger: this.egressLogger,

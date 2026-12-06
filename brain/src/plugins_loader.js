@@ -5,6 +5,24 @@ import { normalizeText } from "./security.js";
 
 const VALID_RISKS = new Set(["low", "medium", "high"]);
 
+const PHONETIC_REPLACEMENTS = [
+  [/\b(g|ge|de|e|em)\s+(meio|maio|mail)\b/gi, "gmail"],
+  [/\b(e-?mail|imeio|imeil)\b/gi, "email"],
+  [/\b(guit[ie]?|git)\s+(rabe|rabi|hubi|hub)\b/gi, "github"],
+  [/\b(iu|you|e\s+o)\s+tube\b/gi, "youtube"],
+  [/\b(tique\s+toque|tic\s+toc|tik\s+tok)\b/gi, "tiktok"],
+  [/\b(uatis\s+api|whats\s+up|zap\s+zap)\b/gi, "whatsapp"],
+  [/\b(abrir|abre)\s+breivi\b/gi, "$1 brave"],
+];
+
+export function fixPhoneticStt(text) {
+  let out = String(text || "");
+  for (const [pattern, replacement] of PHONETIC_REPLACEMENTS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
 function levenshtein(a, b) {
   const m = a.length;
   const n = b.length;
@@ -58,7 +76,8 @@ export async function loadPlugins(pluginsDir) {
  * 2) Fuzzy match for minor offline STT typos (similarity >= 0.78)
  */
 export function matchPluginByPhrase(transcript, pluginRegistry) {
-  const norm = normalizeText(transcript).replace(/^(onix|computador|assistente|chat)\s+/i, "").trim();
+  const corrected = fixPhoneticStt(transcript);
+  const norm = normalizeText(corrected).replace(/^(onix|computador|assistente|chat)\s+/i, "").trim();
   if (!norm) return null;
 
   let best = null;

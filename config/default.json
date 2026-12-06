@@ -28,6 +28,9 @@
     "wake_words": ["ônix", "computador", "assistente"],
     "emergency_phrase": "silêncio total",
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
+    "whisper_enabled": true,
+    "whisper_model": "base",
+    "whisper_dir": "models/whisper",
     "listen_timeout_sec": 25.0,
     "silence_end_sec": 2.4,
     "openwakeword_model_path": ""

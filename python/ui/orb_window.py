@@ -145,6 +145,8 @@ class FloatingOrbWindow(QWidget):
         self._render_glow: float = 0.82
         self._render_mix: float = 0.35
         self._render_rms: float = 0.0
+        self._bg_is_light: bool = False
+        self._last_bg_check: float = 0.0
         self._last_render_key: tuple[Any, ...] | None = None
 
         self._drag_origin: QPoint | None = None
@@ -247,9 +249,14 @@ class FloatingOrbWindow(QWidget):
         self._phase = (self._phase + dt * vis.breath_speed) % TAU
         self._rot_angle = (self._rot_angle + dt * (vis.rot_speed + 1.5 * rms)) % TAU
 
+        if now - self._last_bg_check >= 0.8:
+            self._last_bg_check = now
+            self._sample_background_luminance()
+
         scale, glow, mix = compute_orb_render_params(self._state, self._phase, rms)
         render_key = (
             self._state,
+            self._bg_is_light,
             round(scale, 3),
             round(glow, 3),
             round(mix, 2),
@@ -266,6 +273,24 @@ class FloatingOrbWindow(QWidget):
         self._render_rms = rms
         self.update()
 
+    def _sample_background_luminance(self) -> None:
+        """Detect bright/white pages behind the orb so contrast adapts automatically."""
+        try:
+            screen = QGuiApplication.primaryScreen()
+            if screen is None:
+                return
+            pos = self.pos()
+            sx = max(0, pos.x() - 3) if pos.x() > 4 else pos.x() + self.width() + 3
+            sy = max(0, pos.y() + self.height() // 2)
+            img = screen.grabWindow(0, sx, sy, 1, 1).toImage()
+            if img.isNull():
+                return
+            c = img.pixelColor(0, 0)
+            lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+            self._bg_is_light = lum > 165.0
+        except Exception:
+            pass
+
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
         painter = QPainter(self)
@@ -281,9 +306,10 @@ class FloatingOrbWindow(QWidget):
         sphere_radius = (0.31 * size) * self._render_scale
         dot_scale = _dot_scale_for(size) * 1.35
 
-        # Nearly invisible hit-target inside sphere so transparent background stays easy to click & drag
-        hit_r = max(sphere_radius * 1.15, size * 0.34)
-        painter.setBrush(QColor(8, 12, 20, 16))
+        # Adaptive contrast: frosted dark backing on bright/white pages (e.g. Gmail), transparent on dark
+        hit_r = max(sphere_radius * 1.18, size * 0.36)
+        backing_alpha = 165 if self._bg_is_light else 16
+        painter.setBrush(QColor(12, 18, 30, backing_alpha))
         painter.drawEllipse(QPointF(cx, cy), hit_r, hit_r)
 
         vis = STATE_VISUALS[self._state]

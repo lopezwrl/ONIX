@@ -123,3 +123,14 @@ def test_google_oauth_pkce_helper() -> None:
     assert len(challenge) >= 40
     assert verifier != challenge
     assert "gmail.readonly" in SCOPE_PRESETS["all"][0]
+
+
+def test_whisper_agc_normalization() -> None:
+    from python.stt.whisper_engine import WhisperEngine, normalize_speech_audio
+
+    quiet = np.array([0.01, -0.02, 0.015], dtype=np.float32)
+    boosted = normalize_speech_audio(quiet)
+    assert float(np.max(np.abs(boosted))) > 0.2
+
+    w = WhisperEngine(model_size="base", download_root="models/whisper")
+    assert w.is_ready is False

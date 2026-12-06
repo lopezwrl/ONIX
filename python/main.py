@@ -28,6 +28,7 @@ from python.bridge.ws_client import BrainClient
 from python.config import load_config
 from python.security.vault import SecretVault
 from python.stt.vosk_engine import VoskEngine
+from python.stt.whisper_engine import WhisperEngine
 from python.ui.hotkey import GlobalHotkeyFilter
 from python.ui.orb_window import FloatingOrbWindow
 from python.ui.states import OrbState
@@ -270,8 +271,17 @@ def main(argv: list[str] | None = None) -> int:
         length_scale=float(tts_cfg.get("length_scale", 1.0)),
     )
 
+    whisper_engine: WhisperEngine | None = None
+    if bool(stt_cfg.get("whisper_enabled", True)):
+        whisper_engine = WhisperEngine(
+            model_size=str(stt_cfg.get("whisper_model", "base")),
+            download_root=ROOT_DIR / str(stt_cfg.get("whisper_dir", "models/whisper")),
+        )
+
     if not args.no_models:
         vosk_engine.load()
+        if whisper_engine is not None:
+            whisper_engine.load()
         if not args.ephemeral_keys:
             verifier.load()
         elif verifier.model_available:
@@ -341,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
             on_emergency_pause=lambda: orb.pause_requested.emit(),
             request_pin=pin_bridge.request_pin,
             on_quit_app=lambda: orb.quit_requested.emit(),
+            whisper_engine=whisper_engine,
         )
         orb.quit_requested.connect(quit_app)
         orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)

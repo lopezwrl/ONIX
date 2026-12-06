@@ -21,6 +21,7 @@ from python.audio.tts_piper import PiperTTS
 from python.bridge.ws_client import BrainClient
 from python.security.vault import SecretVault
 from python.stt.vosk_engine import VoskEngine, normalize_pt
+from python.stt.whisper_engine import WhisperEngine
 from python.ui.states import OrbState
 from python.voiceprint.speaker_id import SpeakerVerifier
 
@@ -64,10 +65,12 @@ class VoicePipeline:
         on_emergency_pause: Callable[[], None],
         request_pin: Callable[[str, str | None], tuple[bool, str, str]],
         on_quit_app: Callable[[], None] | None = None,
+        whisper_engine: WhisperEngine | None = None,
     ) -> None:
         self.config = config
         self.mic_monitor = mic_monitor
         self.vosk = vosk_engine
+        self.whisper = whisper_engine
         self.verifier = speaker_verifier
         self.tts = tts
         self.brain = brain_client
@@ -150,14 +153,14 @@ class VoicePipeline:
         segments: list[str] = []
         confs: list[float] = []
 
-        # Adaptive speech threshold from recent ambient noise (handles fan/room noise)
+        # Adaptive speech threshold from recent ambient noise (sensitive to quiet/normal speech)
         recent = list(self._preroll)[-15:]
         ambient_rms = (
-            float(np.median([compute_normalized_rms(c, noise_floor=0.004, gain=8.0) for c in recent]))
+            float(np.median([compute_normalized_rms(c, noise_floor=0.002, gain=12.0) for c in recent]))
             if recent
             else 0.01
         )
-        speech_thresh = max(0.045, min(0.25, ambient_rms * 1.9 + 0.02))
+        speech_thresh = max(0.018, min(0.18, ambient_rms * 1.6 + 0.01))
 
         started = time.monotonic()
         last_speech = started
@@ -176,7 +179,7 @@ class VoicePipeline:
             if chunk is None:
                 break
             buffers.append(chunk)
-            if compute_normalized_rms(chunk, noise_floor=0.004, gain=8.0) > speech_thresh:
+            if compute_normalized_rms(chunk, noise_floor=0.002, gain=12.0) > speech_thresh:
                 heard_speech = True
                 last_speech = time.monotonic()
 
@@ -193,9 +196,16 @@ class VoicePipeline:
             segments.append(final_res.text)
             confs.append(final_res.confidence)
 
+        audio = np.concatenate(buffers) if buffers else np.zeros(0, dtype=np.float32)
+
+        # Prefer high-accuracy offline faster-whisper when loaded (understands WhatsApp, Gmail, normal voice)
+        if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000 and heard_speech:
+            w_res = self.whisper.transcribe(audio)
+            if w_res.text:
+                return w_res.text, max(0.75, w_res.confidence), audio
+
         full_text = " ".join(s.strip() for s in segments if s.strip()).strip()
         avg_conf = sum(confs) / len(confs) if confs else 0.0
-        audio = np.concatenate(buffers) if buffers else np.zeros(0, dtype=np.float32)
         return full_text, avg_conf, audio
 
     def _maybe_save_raw_audio(self, audio: np.ndarray) -> None:
@@ -386,10 +396,10 @@ class VoicePipeline:
                     # Require actual voice energy in preroll to prevent silent room noise triggers
                     recent = list(self._preroll)[-20:]
                     peak_rms = max(
-                        (compute_normalized_rms(c, noise_floor=0.008, gain=8.0) for c in recent),
+                        (compute_normalized_rms(c, noise_floor=0.002, gain=12.0) for c in recent),
                         default=0.0,
                     )
-                    if peak_rms < 0.08:
+                    if peak_rms < 0.018:
                         logger.info("[WAKE_IGNORED] Energia muito baixa (rms=%.3f)", peak_rms)
                         self._preroll.clear()
                         self.vosk.reset_wake()

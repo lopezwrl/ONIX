@@ -221,6 +221,15 @@ test("CommandRouter enforces voice gate, lockout, risk confirmations, and PIN+ch
     assert.equal(ytmRes.status, "ok");
     assert.match(ytmRes.reply, /music\.youtube\.com/);
 
+    const ytmSongRes = await router.handleMessage({
+      id: "1j2",
+      type: "command",
+      text: "tocar linkin park no youtube music",
+      speakerVerified: true,
+    });
+    assert.equal(ytmSongRes.status, "ok");
+    assert.match(ytmSongRes.reply, /music\.youtube\.com\/search\?q=linkin%20park/);
+
     // Installed app lookup from systemProfile
     router.systemProfile = {
       installedApps: { teamviewer: "C:\\Program Files\\TeamViewer\\TeamViewer.exe" },

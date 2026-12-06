@@ -12,12 +12,17 @@ const ALLOWLISTED_SITES = {
 
 export default {
   name: "open_browser",
-  description: "Abre sites permitidos (YouTube Music, YouTube, Gmail, GitHub) ou pesquisa no Google pelo Brave.",
+  description: "Abre sites permitidos (YouTube Music, YouTube, Gmail, GitHub) ou busca música/pesquisa no Brave.",
   phrases: [
     "abrir navegador",
     "abrir brave",
     "abrir google",
     "abrir youtube music",
+    "tocar no youtube music",
+    "tocar musica",
+    "colocar musica",
+    "ouvir musica",
+    "tocar no youtube",
     "abrir youtube",
     "abrir github",
     "abrir gmail",
@@ -39,7 +44,30 @@ export default {
     let url = "";
     let label = "navegador";
 
-    if (args?.query || norm.includes("pesquisar no google") || norm.includes("buscar no google")) {
+    const isMusicPlay =
+      norm.includes("tocar") ||
+      norm.includes("colocar musica") ||
+      norm.includes("ouvir musica") ||
+      (norm.includes("youtube music") && Boolean(args?.query));
+
+    if (isMusicPlay) {
+      const raw = String(args?.query || ctx.rawTranscript || "");
+      const song = raw
+        .replace(/^(onix|computador|assistente)?\s*/i, "")
+        .replace(/\b(tocar|toca|colocar|coloca|ouvir|para|pra|uma|musica|no|na|do|youtube music|youtube)\b/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const useYt = norm.includes("youtube") && !norm.includes("youtube music") && !norm.includes("musica");
+      if (song) {
+        url = useYt
+          ? `https://www.youtube.com/results?search_query=${encodeURIComponent(song)}`
+          : `https://music.youtube.com/search?q=${encodeURIComponent(song)}`;
+        label = `${song} no ${useYt ? "YouTube" : "YouTube Music"}`;
+      } else {
+        url = ALLOWLISTED_SITES["youtube music"];
+        label = "YouTube Music";
+      }
+    } else if (args?.query || norm.includes("pesquisar no google") || norm.includes("buscar no google")) {
       const q = String(
         args?.query || norm.replace(/.*?(pesquisar|buscar) no google\s*/i, "")
       ).trim();

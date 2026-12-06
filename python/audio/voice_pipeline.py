@@ -178,24 +178,26 @@ class VoicePipeline:
         segments: list[str] = []
         confs: list[float] = []
 
-        # Adaptive speech threshold from recent ambient noise (sensitive to quiet/normal speech)
-        recent = list(self._preroll)[-15:]
+        # Adaptive speech threshold using 90th-percentile ambient noise so fan hum won't hold mic open
+        recent = list(self._preroll)[-20:]
         ambient_rms = (
-            float(np.median([compute_normalized_rms(c, noise_floor=0.002, gain=12.0) for c in recent]))
+            float(np.percentile([compute_normalized_rms(c, noise_floor=0.004, gain=10.0) for c in recent], 90))
             if recent
-            else 0.01
+            else 0.02
         )
-        speech_thresh = max(0.018, min(0.18, ambient_rms * 1.6 + 0.01))
+        speech_thresh = max(0.045, min(0.22, ambient_rms * 1.35 + 0.015))
 
         started = time.monotonic()
-        last_speech = started
+        last_activity = started
         heard_speech = False
+        voiced_chunks = 0
+        last_partial = ""
 
         while not self._stop_event.is_set():
             now = time.monotonic()
             if now - started >= timeout_sec:
                 break
-            if heard_speech and (now - last_speech) >= self.silence_end_sec:
+            if heard_speech and (now - last_activity) >= self.silence_end_sec:
                 break
             try:
                 chunk = self._queue.get(timeout=0.1)
@@ -204,17 +206,23 @@ class VoicePipeline:
             if chunk is None:
                 break
             buffers.append(chunk)
-            if compute_normalized_rms(chunk, noise_floor=0.002, gain=12.0) > speech_thresh:
+            if compute_normalized_rms(chunk, noise_floor=0.004, gain=10.0) > speech_thresh:
                 heard_speech = True
-                last_speech = time.monotonic()
+                voiced_chunks += 1
+                last_activity = time.monotonic()
 
             res = self.vosk.process_command_chunk(chunk)
             if res is not None and res.text:
-                # Accumulate across pauses/commas so user can speak full sentences
                 segments.append(res.text)
                 confs.append(res.confidence)
                 heard_speech = True
-                last_speech = time.monotonic()
+                last_activity = time.monotonic()
+            else:
+                partial = self.vosk.get_command_partial()
+                if partial and partial != last_partial:
+                    last_partial = partial
+                    heard_speech = True
+                    last_activity = time.monotonic()
 
         final_res = self.vosk.finish_command_capture()
         if final_res.text:
@@ -226,12 +234,15 @@ class VoicePipeline:
         vosk_conf = sum(confs) / len(confs) if confs else 0.0
         vosk_norm = normalize_pt(vosk_text)
 
+        if not heard_speech or (voiced_chunks < 3 and not vosk_text):
+            return "", 0.0, audio
+
         # Fast-path (<50ms): if Vosk already nailed a core local command, skip Whisper
-        if vosk_text and vosk_conf >= 0.82 and any(p in vosk_norm for p in FAST_VOSK_PHRASES):
+        if vosk_text and vosk_conf >= 0.80 and any(p in vosk_norm for p in FAST_VOSK_PHRASES):
             return vosk_text, vosk_conf, audio
 
         # Prefer high-accuracy offline faster-whisper when loaded (understands WhatsApp, Gmail, normal voice)
-        if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000 and heard_speech:
+        if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000:
             self.on_state(OrbState.THINKING)
             w_res = self.whisper.transcribe(audio)
             if w_res.text:
@@ -412,7 +423,7 @@ class VoicePipeline:
                 if self._continuous_mode.is_set():
                     self.on_state(OrbState.LISTENING)
                     text, conf, audio = self._listen_utterance(
-                        timeout_sec=self.listen_timeout_sec,
+                        timeout_sec=8.0,
                         preroll_chunks=None,
                     )
                     if not self._continuous_mode.is_set() or self._stop_event.is_set():

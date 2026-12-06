@@ -134,19 +134,22 @@ class VoskEngine:
                     return "wake"
             return None
 
-        # Fast wake response (~300ms) requiring 2 consecutive partials (gated by RMS in pipeline)
+        # Immediate wake response (~250ms) when wake word appears in partial (RMS-gated in pipeline)
         partial = normalize_pt(json.loads(self._wake_rec.PartialResult()).get("partial") or "")
         if not partial or partial == "[unk]":
-            self._last_partial_wake = ""
             return None
         tokens = partial.split()
-        hit_ww = next((ww for ww in self.wake_words if ww in tokens), "")
-        if hit_ww and hit_ww == self._last_partial_wake:
+        if any(ww in tokens for ww in self.wake_words):
             self._wake_rec.Reset()
             self._last_partial_wake = ""
             return "wake"
-        self._last_partial_wake = hit_ww
         return None
+
+    def get_command_partial(self) -> str:
+        """Return current partial transcript during active command capture."""
+        if self._cmd_rec is None:
+            return ""
+        return str(json.loads(self._cmd_rec.PartialResult()).get("partial") or "").strip()
 
     def start_command_capture(self) -> None:
         if self._cmd_rec is not None:

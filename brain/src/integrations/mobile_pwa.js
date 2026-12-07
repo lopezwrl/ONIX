@@ -68,12 +68,18 @@ const MOBILE_HTML = `<!doctype html>
           return;
         }
         if (data.status === 'needs_pin') {
-          const pin = prompt(data.actionSummary + (data.challengePhrase ? ' | Desafio: ' + data.challengePhrase : ''));
+          const pin = prompt(data.actionSummary + ' — Informe seu PIN:');
           if (pin === null) return;
+          let challengeAnswer = '';
+          if (data.challengePhrase) {
+            const ans = prompt('Digite exatamente a frase-desafio: ' + data.challengePhrase);
+            if (ans === null) return;
+            challengeAnswer = ans;
+          }
           const pRes = await fetch('/api/pin', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Mobile-Token': token },
-            body: JSON.stringify({ requestId: data.requestId, pin, challengeAnswer: data.challengePhrase || '' })
+            body: JSON.stringify({ requestId: data.requestId, pin, challengeAnswer })
           });
           const pData = await pRes.json();
           log.textContent = pData.reply || JSON.stringify(pData);

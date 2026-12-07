@@ -21,7 +21,7 @@ export class TelegramBotBridge {
     this._running = false;
     this._offset = 0;
     this._timer = null;
-    this._pendingFlow = new Map(); // chatId -> { type: 'confirm'|'pin', requestId }
+    this._pendingFlow = new Map(); // chatId -> { type: 'confirm'|'pin'|'challenge', requestId, ... }
   }
 
   get isConfigured() {
@@ -123,12 +123,38 @@ export class TelegramBotBridge {
       this._pendingFlow.delete(chatId);
       const pinValid =
         typeof this.router.verifyRemotePin === "function" ? this.router.verifyRemotePin(text) : false;
+      if (pending.challengePhrase) {
+        this._pendingFlow.set(chatId, {
+          type: "challenge",
+          requestId: pending.requestId,
+          pinValid,
+          challengePhrase: pending.challengePhrase,
+        });
+        const promptMsg = `PIN recebido. Agora digite exatamente a frase-desafio: ${pending.challengePhrase}`;
+        await this.sendMessage(chatId, promptMsg);
+        return {
+          status: "needs_challenge",
+          requestId: pending.requestId,
+          challengePhrase: pending.challengePhrase,
+          reply: promptMsg,
+        };
+      }
       resp = await this.router.handleMessage({
         id: `tg-${Date.now()}`,
         type: "pin_verify",
         requestId: pending.requestId,
         confirmed: true,
         pinOk: pinValid,
+        challengeAnswer: "",
+      });
+    } else if (pending?.type === "challenge") {
+      this._pendingFlow.delete(chatId);
+      resp = await this.router.handleMessage({
+        id: `tg-${Date.now()}`,
+        type: "pin_verify",
+        requestId: pending.requestId,
+        confirmed: true,
+        pinOk: Boolean(pending.pinValid),
         challengeAnswer: text,
       });
     } else {
@@ -145,7 +171,11 @@ export class TelegramBotBridge {
     if (resp.status === "needs_confirmation") {
       this._pendingFlow.set(chatId, { type: "confirm", requestId: resp.requestId });
     } else if (resp.status === "needs_pin") {
-      this._pendingFlow.set(chatId, { type: "pin", requestId: resp.requestId });
+      this._pendingFlow.set(chatId, {
+        type: "pin",
+        requestId: resp.requestId,
+        challengePhrase: resp.challengePhrase || null,
+      });
     }
 
     await this.sendMessage(chatId, resp.reply || "Comando processado.");

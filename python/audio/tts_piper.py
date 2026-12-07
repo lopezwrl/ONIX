@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -10,7 +11,31 @@ from typing import Any
 import numpy as np
 import sounddevice as sd
 
-from python.audio.mic_monitor import compute_normalized_rms
+from python.audio.mic_monitor import (
+    AUDIO_DEVICE_LOCK,
+    compute_normalized_rms,
+    refresh_audio_devices,
+    register_output_stream,
+)
+
+logger = logging.getLogger("assistente.tts")
+
+
+def _load_piper_classes() -> tuple[Any, Any | None]:
+    """Import PiperVoice and SynthesisConfig from piper_tts (with fallback to piper)."""
+    try:
+        from piper_tts import PiperVoice, SynthesisConfig
+
+        return PiperVoice, SynthesisConfig
+    except ImportError:
+        try:
+            from piper import PiperVoice, SynthesisConfig
+
+            return PiperVoice, SynthesisConfig
+        except ImportError:
+            from piper import PiperVoice
+
+            return PiperVoice, None
 
 
 class PiperTTS:
@@ -42,11 +67,23 @@ class PiperTTS:
     def load(self) -> bool:
         if not self.model_path.exists():
             return False
-        from piper import PiperVoice
+        PiperVoice, _ = _load_piper_classes()
 
         cfg = str(self.config_path) if self.config_path.exists() else None
         self._voice = PiperVoice.load(str(self.model_path), config_path=cfg, use_cuda=False)
         return True
+
+    def _build_synthesis_config(self) -> Any | None:
+        try:
+            _, SynthesisConfig = _load_piper_classes()
+        except ImportError:
+            return None
+        if SynthesisConfig is None:
+            return None
+        return SynthesisConfig(
+            speaker_id=self.speaker_id,
+            length_scale=self.length_scale,
+        )
 
     def synthesize_pcm(self, text: str) -> tuple[np.ndarray, int]:
         """Synthesize text into (float32 mono samples, sample_rate)."""
@@ -55,7 +92,13 @@ class PiperTTS:
 
         chunks: list[np.ndarray] = []
         sample_rate = 22050
-        for audio_chunk in self._voice.synthesize(text):
+        syn_cfg = self._build_synthesis_config()
+        stream_iter = (
+            self._voice.synthesize(text, syn_config=syn_cfg)
+            if syn_cfg is not None
+            else self._voice.synthesize(text)
+        )
+        for audio_chunk in stream_iter:
             if hasattr(audio_chunk, "sample_rate"):
                 sample_rate = int(audio_chunk.sample_rate)
             if hasattr(audio_chunk, "audio_float_array"):
@@ -92,16 +135,38 @@ class PiperTTS:
 
             def _play_chunked() -> None:
                 nonlocal pos
-                with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as out:
+                with AUDIO_DEVICE_LOCK:
+                    cm = sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32")
+                    out = cm.__enter__()
+                    register_output_stream(1)
+                try:
                     while pos < samples.size and not self._abort_event.is_set():
                         chunk = samples[pos : pos + block]
-                        pos += block
                         if on_level is not None:
                             level = compute_normalized_rms(chunk, noise_floor=0.002, gain=5.0)
                             on_level(level)
                         out.write(chunk.reshape(-1, 1))
-                if on_level is not None:
-                    on_level(0.0)
+                        pos += block
+                finally:
+                    with AUDIO_DEVICE_LOCK:
+                        register_output_stream(-1)
+                        try:
+                            cm.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                    if on_level is not None:
+                        on_level(0.0)
 
-            _play_chunked()
+            try:
+                _play_chunked()
+            except Exception as exc:
+                if self._abort_event.is_set():
+                    return False
+                logger.warning("[TTS] Falha no dispositivo de saída (%s); redetectando dispositivos.", exc)
+                refresh_audio_devices()
+                try:
+                    _play_chunked()
+                except Exception as retry_exc:
+                    logger.warning("[TTS] Falha persistente no dispositivo de saída após retry: %s", retry_exc)
+                    return False
             return not self._abort_event.is_set()

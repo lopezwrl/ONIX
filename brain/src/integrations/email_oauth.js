@@ -147,9 +147,11 @@ export async function sendEmailOAuth({
   if (!accessToken) {
     return { status: "error", reply: "Conta de e-mail não conectada via OAuth." };
   }
+  const safeTo = String(to ?? "").replace(/[\r\n]+/g, "").trim();
+  const safeSubject = String(subject ?? "").replace(/[\r\n]+/g, "").trim();
   const rawMime = [
-    `To: ${to}`,
-    `Subject: ${subject}`,
+    `To: ${safeTo}`,
+    `Subject: ${safeSubject}`,
     "Content-Type: text/plain; charset=utf-8",
     "",
     bodyText,
@@ -161,7 +163,7 @@ export async function sendEmailOAuth({
     destination: url,
     category: "email_oauth_send",
     byteCount: encoded.length,
-    summary: `Envio autorizado de e-mail para ${to}`,
+    summary: `Envio autorizado de e-mail para ${safeTo}`,
     authorizedByVoice: true,
   });
 
@@ -176,7 +178,7 @@ export async function sendEmailOAuth({
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return { status: "error", reply: `Falha ao enviar e-mail (${res.status}).` };
-    return { status: "ok", reply: `E-mail enviado para ${to}.` };
+    return { status: "ok", reply: `E-mail enviado para ${safeTo}.` };
   } catch {
     return { status: "offline", reply: "Sem internet para enviar o e-mail." };
   }

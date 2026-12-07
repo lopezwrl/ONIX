@@ -43,6 +43,7 @@ class VoskEngine:
         wake_word: str = "ônix",
         wake_words: list[str] | None = None,
         emergency_phrase: str = "silêncio total",
+        emergency_phrases: list[str] | None = None,
         openwakeword_model_path: str | Path | None = None,
     ) -> None:
         self.model_path = Path(model_path)
@@ -56,6 +57,20 @@ class VoskEngine:
         self.wake_word = self.wake_words[0]
         self.emergency_phrase_grammar = emergency_phrase.lower().strip()
         self.emergency_phrase = normalize_pt(emergency_phrase)
+        default_emergencies = [emergency_phrase, "para tudo", "pare tudo", "cancelar tudo"]
+        raw_emergencies = list(emergency_phrases) if emergency_phrases else default_emergencies
+        if emergency_phrase not in raw_emergencies:
+            raw_emergencies.insert(0, emergency_phrase)
+        seen_ep: set[str] = set()
+        self.emergency_phrases_grammar: list[str] = []
+        self.emergency_phrases: list[str] = []
+        for ep in raw_emergencies:
+            g = str(ep).lower().strip()
+            n = normalize_pt(g)
+            if n and n not in seen_ep:
+                seen_ep.add(n)
+                self.emergency_phrases_grammar.append(g)
+                self.emergency_phrases.append(n)
         self.openwakeword_model_path = Path(openwakeword_model_path) if openwakeword_model_path else None
 
         self._model: Any = None
@@ -79,8 +94,9 @@ class VoskEngine:
         grammar_words: list[str] = []
         for ww in self.wake_words_grammar:
             grammar_words.append(ww)
-            grammar_words.append(f"{ww} {self.emergency_phrase_grammar}")
-        grammar_words.append(self.emergency_phrase_grammar)
+            for ep in self.emergency_phrases_grammar:
+                grammar_words.append(f"{ww} {ep}")
+        grammar_words.extend(self.emergency_phrases_grammar)
         grammar_words.append("[unk]")
         grammar = json.dumps(grammar_words, ensure_ascii=False)
 
@@ -124,7 +140,7 @@ class VoskEngine:
             self._last_partial_wake = ""
             if not text:
                 return None
-            if self.emergency_phrase in text:
+            if any(ep in text for ep in self.emergency_phrases):
                 self._wake_rec.Reset()
                 return "emergency"
             tokens = text.split()
@@ -138,6 +154,10 @@ class VoskEngine:
         partial = normalize_pt(json.loads(self._wake_rec.PartialResult()).get("partial") or "")
         if not partial or partial == "[unk]":
             return None
+        if any(ep in partial for ep in self.emergency_phrases):
+            self._wake_rec.Reset()
+            self._last_partial_wake = ""
+            return "emergency"
         tokens = partial.split()
         if any(ww in tokens for ww in self.wake_words):
             self._wake_rec.Reset()

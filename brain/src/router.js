@@ -6,6 +6,8 @@ import { interpretWithLocalLLM } from "./integrations/local_llm.js";
 import { generateChallengePhrase, normalizeText } from "./security.js";
 import { getSessionSuggestion, recordWorkspaceItem } from "../plugins/workspace_memory.js";
 
+export const PENDING_REQUEST_TTL_MS = 5 * 60 * 1000;
+
 /**
  * Routes transcripts through speaker verification, local plugins, Gemini/local LLM,
  * risk-tiered confirmations, and encrypted audit logging.
@@ -24,6 +26,7 @@ export class CommandRouter {
     telegramBot = null,
     mobilePwaInfo = null,
     systemProfile = null,
+    pendingRequestTtlMs = PENDING_REQUEST_TTL_MS,
   }) {
     this.config = config;
     this.rootDir = rootDir;
@@ -37,6 +40,7 @@ export class CommandRouter {
     this.telegramBot = telegramBot;
     this.mobilePwaInfo = mobilePwaInfo;
     this.systemProfile = systemProfile;
+    this.pendingRequestTtlMs = pendingRequestTtlMs;
     this.pendingRequests = new Map();
     this.activeTimers = [];
     this.notifications = [];
@@ -313,11 +317,20 @@ export class CommandRouter {
     };
   }
 
-  async _dispatchPlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript }) {
+  async _dispatchPlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript, suggestedReply = "" }) {
     if (plugin.risk === "low") {
-      return this._executePlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript });
+      return this._executePlugin({
+        id,
+        commandId,
+        plugin,
+        args,
+        matchedPhrase,
+        rawTranscript,
+        suggestedReply,
+      });
     }
 
+    this._cleanupExpiredPending();
     const requestId = crypto.randomBytes(12).toString("hex");
     this.pendingRequests.set(requestId, {
       commandId,
@@ -325,6 +338,7 @@ export class CommandRouter {
       args,
       matchedPhrase,
       rawTranscript,
+      suggestedReply,
       stage: "spoken_confirm",
       challengePhrase: null,
       createdAt: Date.now(),
@@ -342,8 +356,20 @@ export class CommandRouter {
   async _handleConfirm({ id, requestId, confirmed }) {
     const pending = this.pendingRequests.get(requestId);
     if (!pending) {
+      this._cleanupExpiredPending();
       return { id, status: "error", reply: "Solicitação expirada ou inexistente." };
     }
+    if (this._isPendingExpired(pending)) {
+      this.pendingRequests.delete(requestId);
+      this.db.logAudit?.("pending_request_expired", {
+        requestId,
+        actionName: pending.plugin?.name || "unknown",
+        stage: pending.stage || "spoken_confirm",
+      });
+      this._cleanupExpiredPending();
+      return { id, status: "error", reply: "Solicitação expirada. Peça o comando novamente." };
+    }
+    this._cleanupExpiredPending(Date.now(), requestId);
 
     this.db.logConfirmation({
       commandId: pending.commandId,
@@ -388,8 +414,20 @@ export class CommandRouter {
   async _handlePinVerify({ id, requestId, confirmed, pinOk, challengeAnswer }) {
     const pending = this.pendingRequests.get(requestId);
     if (!pending) {
+      this._cleanupExpiredPending();
       return { id, status: "error", reply: "Solicitação de PIN expirada." };
     }
+    if (this._isPendingExpired(pending)) {
+      this.pendingRequests.delete(requestId);
+      this.db.logAudit?.("pending_request_expired", {
+        requestId,
+        actionName: pending.plugin?.name || "unknown",
+        stage: pending.stage || "pin",
+      });
+      this._cleanupExpiredPending();
+      return { id, status: "error", reply: "Solicitação expirada. Peça o comando novamente." };
+    }
+    this._cleanupExpiredPending(Date.now(), requestId);
 
     if (!confirmed) {
       this.pendingRequests.delete(requestId);
@@ -439,7 +477,7 @@ export class CommandRouter {
     return this._executePlugin({ id, ...pending });
   }
 
-  async _executePlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript }) {
+  async _executePlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript, suggestedReply = "" }) {
     const ctx = {
       config: this.config,
       rootDir: this.rootDir,
@@ -468,17 +506,24 @@ export class CommandRouter {
           label: String(args?.query || args?.title || res?.url || args?.url || ""),
         });
       }
+      const rawReply = String(res?.reply || "").trim();
+      const cleanSuggested = String(suggestedReply || "").trim();
+      const finalReply =
+        plugin.name === "answer"
+          ? cleanSuggested || rawReply
+          : rawReply || cleanSuggested;
+
       this.db.logExecutedAction({
         commandId,
         actionName: plugin.name,
         riskLevel: plugin.risk,
         args: args || {},
         status: res.status || "ok",
-        resultText: res.reply || "",
+        resultText: finalReply,
       });
-      if (rawTranscript && res.reply) {
+      if (rawTranscript && finalReply) {
         this.conversationHistory.push({ role: "user", text: rawTranscript });
-        this.conversationHistory.push({ role: "model", text: res.reply });
+        this.conversationHistory.push({ role: "model", text: finalReply });
         if (this.conversationHistory.length > 10) {
           this.conversationHistory = this.conversationHistory.slice(-10);
         }
@@ -486,7 +531,7 @@ export class CommandRouter {
       return {
         id,
         status: res.status || "ok",
-        reply: res.reply || "",
+        reply: finalReply,
         ...(res.controlAction ? { controlAction: res.controlAction } : {}),
       };
     } catch (err) {
@@ -500,6 +545,28 @@ export class CommandRouter {
       });
       return { id, status: "error", reply: `Erro ao executar ${plugin.name}: ${err.message}` };
     }
+  }
+
+  _isPendingExpired(pending, nowMs = Date.now()) {
+    if (!pending || typeof pending.createdAt !== "number") return false;
+    return nowMs - pending.createdAt > this.pendingRequestTtlMs;
+  }
+
+  _cleanupExpiredPending(nowMs = Date.now(), excludeRequestId = null) {
+    let removed = 0;
+    for (const [reqId, entry] of this.pendingRequests.entries()) {
+      if (excludeRequestId && reqId === excludeRequestId) continue;
+      if (this._isPendingExpired(entry, nowMs)) {
+        this.pendingRequests.delete(reqId);
+        this.db.logAudit?.("pending_request_expired", {
+          requestId: reqId,
+          actionName: entry.plugin?.name || "unknown",
+          stage: entry.stage || "unknown",
+        });
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   _scheduleTimer(seconds, label) {

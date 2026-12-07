@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { execFileSafe, getExecFile, getPlatform } from "../src/os_helpers.js";
 
 export default {
   name: "open_folder",
@@ -30,6 +31,34 @@ export default {
     if (ctx.dryRun) {
       return { status: "ok", reply: `Abriria pasta ${target}.` };
     }
+
+    const platform = getPlatform(ctx);
+    if (platform === "darwin") {
+      const res = await execFileSafe("open", [target], {}, getExecFile(ctx));
+      if (!res.ok) {
+        return {
+          status: "error",
+          reply: res.missing ? "Ferramenta 'open' não encontrada no macOS." : `Não consegui abrir a pasta ${path.basename(target)}.`,
+        };
+      }
+      return { status: "ok", reply: `Abrindo pasta ${path.basename(target)}.` };
+    }
+    if (platform === "linux") {
+      const res = await execFileSafe("xdg-open", [target], {}, getExecFile(ctx));
+      if (!res.ok) {
+        return {
+          status: "error",
+          reply: res.missing
+            ? "Instale 'xdg-utils' (xdg-open) para abrir pastas no Linux."
+            : `Não consegui abrir a pasta ${path.basename(target)}.`,
+        };
+      }
+      return { status: "ok", reply: `Abrindo pasta ${path.basename(target)}.` };
+    }
+    if (platform !== "win32") {
+      return { status: "error", reply: `Sistema operacional não suportado: ${platform}.` };
+    }
+
     execFile("explorer.exe", [target], { shell: false }, () => {});
     return { status: "ok", reply: `Abrindo pasta ${path.basename(target)}.` };
   },

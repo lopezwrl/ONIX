@@ -2,14 +2,101 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import sounddevice as sd
+
+logger = logging.getLogger("assistente.audio")
+
+AUDIO_DEVICE_LOCK = threading.RLock()
+_ACTIVE_OUTPUT_STREAMS = 0
+_REGISTERED_MONITORS: weakref.WeakSet[MicMonitor] = weakref.WeakSet()
+
+
+def register_output_stream(delta: int) -> int:
+    """Track active OutputStream count under AUDIO_DEVICE_LOCK so refresh won't kill playback."""
+    global _ACTIVE_OUTPUT_STREAMS
+    with AUDIO_DEVICE_LOCK:
+        _ACTIVE_OUTPUT_STREAMS = max(0, _ACTIVE_OUTPUT_STREAMS + delta)
+        return _ACTIVE_OUTPUT_STREAMS
+
+
+def get_active_output_streams() -> int:
+    with AUDIO_DEVICE_LOCK:
+        return _ACTIVE_OUTPUT_STREAMS
+
+
+def _snapshot_audio_devices() -> tuple[Any, ...] | None:
+    """Capture a comparable snapshot of available audio devices and defaults."""
+    with AUDIO_DEVICE_LOCK:
+        query = getattr(sd, "query_devices", None)
+        if not callable(query):
+            return None
+        try:
+            devs = query()
+            default_obj = getattr(sd, "default", None)
+            raw_default = getattr(default_obj, "device", None) if default_obj is not None else None
+            try:
+                default_dev = tuple(raw_default) if raw_default is not None else ()
+            except TypeError:
+                default_dev = (raw_default,)
+            if isinstance(devs, (list, tuple)):
+                sig = tuple(
+                    (
+                        d.get("name") if isinstance(d, dict) else str(d),
+                        d.get("max_input_channels", 0) if isinstance(d, dict) else 0,
+                        d.get("max_output_channels", 0) if isinstance(d, dict) else 0,
+                    )
+                    for d in devs
+                )
+                return (default_dev, sig)
+            return (default_dev, str(devs))
+        except Exception:
+            return None
+
+
+def refresh_audio_devices(*, force: bool = False) -> bool:
+    """Safely reinitialize PortAudio while coordinating with active input/output streams."""
+    with AUDIO_DEVICE_LOCK:
+        if _ACTIVE_OUTPUT_STREAMS > 0 and not force:
+            logger.debug("[AUDIO] Adiando reinicialização PortAudio: OutputStream ativo.")
+            return False
+        terminate = getattr(sd, "_terminate", None)
+        initialize = getattr(sd, "_initialize", None)
+        if not callable(terminate) or not callable(initialize):
+            return False
+
+        # Close active MicMonitor streams before Pa_Terminate so PortAudio doesn't tear down live streams
+        monitors_to_restore: list[MicMonitor] = []
+        for mon in list(_REGISTERED_MONITORS):
+            if mon._has_stream() and not mon.is_paused:
+                monitors_to_restore.append(mon)
+                mon.stop()
+            elif mon._has_stream():
+                mon.stop()
+
+        try:
+            terminate()
+            initialize()
+            logger.info("[AUDIO] Dispositivos PortAudio reinicializados.")
+            ok = True
+        except Exception as exc:
+            logger.warning("[AUDIO] Falha ao reinicializar PortAudio: %s", exc)
+            ok = False
+
+        for mon in monitors_to_restore:
+            try:
+                mon._open_only()
+            except Exception as exc:
+                logger.warning("[AUDIO] Falha ao reabrir MicMonitor após refresh: %s", exc)
+        return ok
 
 
 def compute_normalized_rms(
@@ -53,6 +140,13 @@ class MicMonitor:
         self._paused: bool = False
         self._last_callback_at: float = 0.0
         self._chunk_callback: Callable[[np.ndarray], None] | None = None
+        self._device_snapshot: tuple[Any, ...] | None = None
+        with AUDIO_DEVICE_LOCK:
+            _REGISTERED_MONITORS.add(self)
+
+    def _has_stream(self) -> bool:
+        with AUDIO_DEVICE_LOCK:
+            return self._stream is not None
 
     def set_chunk_callback(self, callback: Callable[[np.ndarray], None] | None) -> None:
         """Register an optional listener receiving mono float32 audio chunks."""
@@ -85,11 +179,8 @@ class MicMonitor:
         if cb is not None:
             cb(mono.copy())
 
-    def start(self) -> bool:
-        """Start microphone input stream. Returns False if unavailable."""
-        if self._stream is not None:
-            return True
-        try:
+    def _open_stream(self) -> None:
+        with AUDIO_DEVICE_LOCK:
             self._stream = sd.InputStream(
                 samplerate=self.sample_rate,
                 blocksize=self.block_size,
@@ -99,25 +190,85 @@ class MicMonitor:
                 callback=self._audio_callback,
             )
             self._stream.start()
+
+    def _open_only(self) -> bool:
+        """Open stream without triggering refresh_audio_devices (called from refresh)."""
+        with AUDIO_DEVICE_LOCK:
+            if self._stream is not None:
+                return True
+            current_snapshot = _snapshot_audio_devices()
+            try:
+                self._open_stream()
+                with self._lock:
+                    self._last_error = None
+                    self._paused = False
+                    self._last_callback_at = time.monotonic()
+                    self._device_snapshot = current_snapshot
+                return True
+            except Exception as exc:
+                self._stream = None
+                with self._lock:
+                    self._last_error = str(exc)
+                return False
+
+    def start(self) -> bool:
+        """Start microphone input stream. Redetects devices automatically if opening fails."""
+        with AUDIO_DEVICE_LOCK:
+            if self._stream is not None:
+                return True
+            current_snapshot = _snapshot_audio_devices()
             with self._lock:
-                self._last_error = None
-                self._paused = False
-                self._last_callback_at = time.monotonic()
-            return True
-        except Exception as exc:
-            self._stream = None
-            with self._lock:
-                self._last_error = str(exc)
-            return False
+                prev_snapshot = self._device_snapshot
+            if (
+                prev_snapshot is not None
+                and current_snapshot is not None
+                and current_snapshot != prev_snapshot
+            ):
+                refresh_audio_devices()
+                current_snapshot = _snapshot_audio_devices()
+            try:
+                self._open_stream()
+                with self._lock:
+                    self._last_error = None
+                    self._paused = False
+                    self._last_callback_at = time.monotonic()
+                    self._device_snapshot = current_snapshot
+                return True
+            except Exception as first_exc:
+                self._stream = None
+                logger.warning(
+                    "[MIC] Falha ao abrir microfone (%s); tentando redetectar dispositivos.",
+                    first_exc,
+                )
+                refresh_audio_devices()
+                try:
+                    self._open_stream()
+                    with self._lock:
+                        self._last_error = None
+                        self._paused = False
+                        self._last_callback_at = time.monotonic()
+                        self._device_snapshot = _snapshot_audio_devices()
+                    return True
+                except Exception as exc:
+                    self._stream = None
+                    with self._lock:
+                        self._last_error = str(exc)
+                    return False
 
     def stop(self) -> None:
-        """Stop and close the microphone stream."""
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
+        """Stop and close the microphone stream safely even if device was unplugged."""
+        with AUDIO_DEVICE_LOCK:
+            stream = self._stream
+            self._stream = None
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception as exc:
+                    logger.warning("[MIC] Erro ao parar stream (dispositivo removido?): %s", exc)
+                try:
+                    stream.close()
+                except Exception as exc:
+                    logger.warning("[MIC] Erro ao fechar stream (dispositivo removido?): %s", exc)
         with self._lock:
             self._smoothed_level = 0.0
 
@@ -149,19 +300,34 @@ class MicMonitor:
             return self._smoothed_level
 
     def ensure_alive(self, stale_after_sec: float = 4.0) -> bool:
-        """Restart the input stream if Windows sleep/lock stalled PortAudio."""
-        with self._lock:
-            if self._paused:
-                return True
+        """Restart the input stream if sleep/lock or USB device change stalled PortAudio."""
+        with AUDIO_DEVICE_LOCK:
+            with self._lock:
+                if self._paused:
+                    return True
+                last_cb = self._last_callback_at
+                prev_snapshot = self._device_snapshot
             stream = self._stream
-            last_cb = self._last_callback_at
-        if stream is None:
-            return self.start()
-        try:
-            active = bool(stream.active)
-        except Exception:
-            active = False
-        if not active or (last_cb > 0.0 and (time.monotonic() - last_cb) > stale_after_sec):
-            self.stop()
-            return self.start()
-        return True
+            if stream is None:
+                refresh_audio_devices()
+                return self.start()
+            current_snapshot = _snapshot_audio_devices()
+            devices_changed = (
+                prev_snapshot is not None
+                and current_snapshot is not None
+                and current_snapshot != prev_snapshot
+            )
+            if devices_changed:
+                logger.info("[MIC] Mudança de dispositivo de áudio detectada; reabrindo stream.")
+                self.stop()
+                refresh_audio_devices()
+                return self.start()
+            try:
+                active = bool(stream.active)
+            except Exception:
+                active = False
+            if not active or (last_cb > 0.0 and (time.monotonic() - last_cb) > stale_after_sec):
+                self.stop()
+                refresh_audio_devices()
+                return self.start()
+            return True

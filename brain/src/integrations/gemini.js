@@ -139,10 +139,11 @@ export async function interpretWithGemini({
   for (const turn of (history || []).slice(-6)) {
     contents.push({ role: turn.role, parts: [{ text: turn.text }] });
   }
-  contents.push({ role: "user", parts: [{ text: `${systemPrompt}\n\nPedido atual: ${transcript}` }] });
+  contents.push({ role: "user", parts: [{ text: `Pedido atual: ${transcript}` }] });
 
   const callGenerate = async (targetModel, useJsonMime = true) => {
     const body = {
+      systemInstruction: { parts: [{ text: systemPrompt }] },
       contents,
       generationConfig: useJsonMime
         ? { responseMimeType: "application/json", temperature: 0.1 }

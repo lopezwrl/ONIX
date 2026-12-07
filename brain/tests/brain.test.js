@@ -7,7 +7,7 @@ import WebSocket from "ws";
 
 import { EncryptedDatabase } from "../src/db.js";
 import { EgressLogger } from "../src/egress_log.js";
-import { buildOAuthPkceRequest } from "../src/integrations/email_oauth.js";
+import { buildOAuthPkceRequest, sendEmailOAuth } from "../src/integrations/email_oauth.js";
 import { interpretWithGemini, resetGeminiModelCache } from "../src/integrations/gemini.js";
 import { buildCalendarOAuthUrl, createReminderTask, listTodayEvents } from "../src/integrations/google_calendar.js";
 import { interpretWithLocalLLM } from "../src/integrations/local_llm.js";
@@ -16,7 +16,7 @@ import { controlPairedPhone } from "../src/integrations/phone_link.js";
 import { TelegramBotBridge } from "../src/integrations/telegram_bot.js";
 import { fetchTikTokAccountSummary } from "../src/integrations/tiktok_api.js";
 import { loadPlugins } from "../src/plugins_loader.js";
-import { CommandRouter } from "../src/router.js";
+import { CommandRouter, PENDING_REQUEST_TTL_MS } from "../src/router.js";
 import { validateStructuredAction } from "../src/schema.js";
 import { SecurityGuard } from "../src/security.js";
 import { startBrainServer } from "../src/server.js";
@@ -537,18 +537,22 @@ test("Gemini schema validation blocks non-allowlisted actions and logs egress", 
     );
     assert.equal(blocked.valid, false);
 
-    const mockFetch = async () => ({
-      ok: true,
-      json: async () => ({
-        candidates: [
-          {
-            content: {
-              parts: [{ text: JSON.stringify({ pluginName: "clock", args: { mode: "time" }, reply: "Vendo hora" }) }],
+    let capturedReqBody = null;
+    const mockFetch = async (_url, opts) => {
+      capturedReqBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ pluginName: "clock", args: { mode: "time" }, reply: "Vendo hora" }) }],
+              },
             },
-          },
-        ],
-      }),
-    });
+          ],
+        }),
+      };
+    };
     const res = await interpretWithGemini({
       transcript: "me diga o horário atual por favor",
       config: CONFIG,
@@ -560,6 +564,9 @@ test("Gemini schema validation blocks non-allowlisted actions and logs egress", 
     assert.equal(res.status, "ok");
     assert.equal(res.action.pluginName, "clock");
     assert.equal(egress.readRecent(5).length, 1);
+    assert.ok(capturedReqBody.systemInstruction?.parts?.[0]?.text?.includes("Plugins disponíveis"));
+    assert.equal(capturedReqBody.contents.length, 1);
+    assert.equal(capturedReqBody.contents[0].parts[0].text, "Pedido atual: me diga o horário atual por favor");
 
     const offlineRes = await interpretWithGemini({
       transcript: "oi",
@@ -837,6 +844,204 @@ test("Smartphone integrations: Telegram bot, Mobile PWA, Phone Link, and Google 
     assert.match(taskRes.reply, /Revisar PR/);
   } finally {
     await pwa.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CommandRouter uses suggestedReply for answer plugin and as fallback when reply is empty", async () => {
+  const dir = makeTempDir("suggested_reply");
+  const db = new EncryptedDatabase(path.join(dir, "brain.db"), "secret-passphrase-123");
+  const security = new SecurityGuard({ lockDurationMs: 60000 });
+  const egress = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const registry = await loadPlugins(path.join(ROOT_DIR, "brain", "plugins"));
+  const router = new CommandRouter({
+    config: CONFIG,
+    rootDir: ROOT_DIR,
+    db,
+    security,
+    egressLogger: egress,
+    pluginRegistry: registry,
+    dryRun: true,
+  });
+
+  try {
+    const cmdId1 = db.logHeardCommand({ transcript: "oi", confidence: 0.9, speakerVerified: true, speakerScore: 1 });
+    const answerPlugin = registry.get("answer");
+    const ansRes = await router._dispatchPlugin({
+      id: "1",
+      commandId: cmdId1,
+      plugin: answerPlugin,
+      args: { text: "Texto do plugin" },
+      matchedPhrase: "",
+      rawTranscript: "oi",
+      suggestedReply: "Resposta sugerida natural",
+    });
+    assert.equal(ansRes.reply, "Resposta sugerida natural");
+
+    const cmdId2 = db.logHeardCommand({ transcript: "teste", confidence: 0.9, speakerVerified: true, speakerScore: 1 });
+    const customSilentPlugin = {
+      name: "silent_low",
+      description: "Silent",
+      risk: "low",
+      async execute() {
+        return { status: "ok", reply: "" };
+      },
+    };
+    const fallbackRes = await router._dispatchPlugin({
+      id: "2",
+      commandId: cmdId2,
+      plugin: customSilentPlugin,
+      args: {},
+      matchedPhrase: "",
+      rawTranscript: "teste",
+      suggestedReply: "Fallback amigável",
+    });
+    assert.equal(fallbackRes.reply, "Fallback amigável");
+
+    const cmdId3 = db.logHeardCommand({ transcript: "que horas são", confidence: 0.9, speakerVerified: true, speakerScore: 1 });
+    const clockPlugin = registry.get("clock");
+    const clockRes = await router._dispatchPlugin({
+      id: "3",
+      commandId: cmdId3,
+      plugin: clockPlugin,
+      args: { mode: "time" },
+      matchedPhrase: "",
+      rawTranscript: "que horas são",
+      suggestedReply: "Não deve sobrescrever",
+    });
+    assert.notEqual(clockRes.reply, "Não deve sobrescrever");
+    assert.ok(clockRes.reply.length > 0);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Etapa 6: pendingRequests TTL, email CRLF sanitization, PWA prompt, and Telegram two-step pin->challenge", async () => {
+  const dir = makeTempDir("etapa6");
+  const db = new EncryptedDatabase(path.join(dir, "e6.db"), "etapa6-secret-key-1234567890");
+  const security = new SecurityGuard({ maxFailures: 3, lockoutSeconds: 30 });
+  const egress = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const registry = await loadPlugins(path.join(ROOT_DIR, "brain", "plugins"));
+  const cfg = structuredClone(CONFIG);
+  cfg.integrations.gemini.enabled = false;
+  cfg.security.challenge_phrase_for_high_risk = true;
+
+  assert.equal(PENDING_REQUEST_TTL_MS, 5 * 60 * 1000);
+
+  const router = new CommandRouter({
+    config: cfg,
+    rootDir: ROOT_DIR,
+    db,
+    security,
+    egressLogger: egress,
+    pluginRegistry: registry,
+    dryRun: true,
+    verifyRemotePin: (pin) => pin === "4829",
+  });
+
+  try {
+    // 1. pendingRequests TTL expiration on confirm and pin_verify
+    const cmdResp = await router.handleMessage({
+      id: "ttl-1",
+      type: "command",
+      text: "desligar computador",
+      confidence: 0.95,
+      speakerVerified: true,
+      speakerScore: 0.9,
+    });
+    assert.equal(cmdResp.status, "needs_confirmation");
+    const pendingConfirm = router.pendingRequests.get(cmdResp.requestId);
+    assert.ok(pendingConfirm);
+    pendingConfirm.createdAt = Date.now() - PENDING_REQUEST_TTL_MS - 1000;
+
+    const expiredConfirm = await router.handleMessage({
+      id: "ttl-2",
+      type: "confirm",
+      requestId: cmdResp.requestId,
+      confirmed: true,
+    });
+    assert.equal(expiredConfirm.status, "error");
+    assert.equal(expiredConfirm.reply, "Solicitação expirada. Peça o comando novamente.");
+    assert.equal(router.pendingRequests.has(cmdResp.requestId), false);
+
+    // 2. CRLF header injection sanitization in sendEmailOAuth
+    let capturedRawPayload = null;
+    const emailRes = await sendEmailOAuth({
+      to: "destinatario@example.com\r\nBcc: atacante@evil.com",
+      subject: "Relatório\r\nCc: leak@evil.com",
+      bodyText: "Corpo do e-mail",
+      accessToken: "oauth-tok-123",
+      egressLogger: egress,
+      fetchFn: async (_url, opts) => {
+        capturedRawPayload = JSON.parse(opts.body);
+        return { ok: true, json: async () => ({ id: "msg-1" }) };
+      },
+    });
+    assert.equal(emailRes.status, "ok");
+    const decodedMime = Buffer.from(capturedRawPayload.raw, "base64url").toString("utf8");
+    const [headerSection] = decodedMime.split("\r\n\r\n");
+    const headerLines = headerSection.split("\r\n");
+    assert.equal(headerLines.length, 3);
+    assert.ok(headerLines[0].startsWith("To: "));
+    assert.ok(headerLines[1].startsWith("Subject: "));
+    assert.equal(headerLines[2], "Content-Type: text/plain; charset=utf-8");
+
+    // 3. Mobile PWA asks user via prompt() for challengeAnswer instead of auto-filling
+    const pwa = new MobilePwaServer({
+      host: "127.0.0.1",
+      port: 0,
+      token: "mobile-e6-token-12345",
+      router,
+    });
+    const pwaInfo = await pwa.start();
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${pwaInfo.port}/`)).text();
+      assert.doesNotMatch(html, /challengeAnswer:\s*data\.challengePhrase/);
+      assert.match(html, /prompt\(['"]Digite exatamente a frase-desafio:/);
+    } finally {
+      await pwa.close();
+    }
+
+    // 4. Telegram two-step pin -> challenge flow without colliding PIN and challengeAnswer
+    const tgSent = [];
+    const tg = new TelegramBotBridge({
+      token: "bot-token-e6",
+      allowedChatId: "777001",
+      router,
+      egressLogger: egress,
+      fetchFn: async (_url, opts) => {
+        tgSent.push(JSON.parse(opts.body));
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+    });
+
+    const step1 = await tg.handleIncomingText("777001", "desligar computador");
+    assert.equal(step1.status, "needs_confirmation");
+
+    const step2 = await tg.handleIncomingText("777001", "sim");
+    assert.equal(step2.status, "needs_pin");
+    assert.ok(step2.challengePhrase);
+
+    const step3 = await tg.handleIncomingText("777001", "4829");
+    assert.equal(step3.status, "needs_challenge");
+    const pendingChallenge = tg._pendingFlow.get("777001");
+    assert.equal(pendingChallenge.type, "challenge");
+    assert.equal(pendingChallenge.pinValid, true);
+
+    const step4 = await tg.handleIncomingText("777001", step2.challengePhrase);
+    assert.equal(step4.status, "ok");
+    assert.equal(tg._pendingFlow.has("777001"), false);
+
+    // Wrong challenge fails even with valid PIN
+    await tg.handleIncomingText("777001", "desligar computador");
+    const confirmBad = await tg.handleIncomingText("777001", "sim");
+    assert.equal(confirmBad.status, "needs_pin");
+    await tg.handleIncomingText("777001", "4829");
+    const wrongChallenge = await tg.handleIncomingText("777001", "frase errada xyz");
+    assert.equal(wrongChallenge.status, "denied");
+  } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

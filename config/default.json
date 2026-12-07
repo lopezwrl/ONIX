@@ -28,6 +28,7 @@
     "wake_word": "ônix",
     "wake_words": ["ônix", "computador", "assistente"],
     "emergency_phrase": "silêncio total",
+    "emergency_phrases": ["silêncio total", "para tudo", "pare tudo", "cancelar tudo"],
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
     "whisper_enabled": true,
     "whisper_model": "base",
@@ -89,9 +90,27 @@
       "enabled": true,
       "model": "auto"
     },
+    "gemini_live": {
+      "enabled": true,
+      "model": "gemini-4-live",
+      "voice_name": "Aoede",
+      "input_sample_rate": 16000,
+      "output_sample_rate": 24000
+    },
     "gemini_cli": {
       "enabled": true,
       "binary": "gemini"
+    },
+    "computer_use": {
+      "enabled": true,
+      "model": "gemini-4-hydrogen",
+      "fallback_models": [
+        "gemini-3.5-flash",
+        "gemini-2.5-computer-use-preview-10-2025"
+      ],
+      "enable_prompt_injection_detection": true,
+      "max_steps": 8,
+      "max_recent_screenshots": 3
     },
     "email": {
       "enabled": false,

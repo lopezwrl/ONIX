@@ -1,4 +1,21 @@
 import { execFile } from "node:child_process";
+import os from "node:os";
+import { execFileSafe, getExecFile, getPlatform } from "../src/os_helpers.js";
+
+const DARWIN_ALIASES = {
+  "bloco de notas": "TextEdit",
+  notepad: "TextEdit",
+  calculadora: "Calculator",
+  explorador: "Finder",
+  whatsapp: "WhatsApp",
+};
+
+const LINUX_ALIASES = {
+  "bloco de notas": "gedit",
+  notepad: "gedit",
+  calculadora: "gnome-calculator",
+  whatsapp: "whatsapp",
+};
 
 export default {
   name: "open_app",
@@ -67,6 +84,65 @@ export default {
           target = installed[matchedName];
         }
       }
+    }
+
+    const platform = getPlatform(ctx);
+    if (platform !== "win32") {
+      const execFn = getExecFile(ctx);
+      if (platform === "darwin") {
+        const appTarget = target || DARWIN_ALIASES[query] || query;
+        if (!appTarget) {
+          return { status: "error", reply: "Não entendi qual aplicativo abrir." };
+        }
+        if (ctx.dryRun) {
+          return { status: "ok", reply: `Abriria ${matchedName || appTarget} (${appTarget}).` };
+        }
+        const res = await execFileSafe("open", ["-a", appTarget], {}, execFn);
+        if (!res.ok) {
+          return {
+            status: "error",
+            reply: res.missing
+              ? "Ferramenta 'open' não encontrada no macOS."
+              : `Não consegui abrir ${matchedName || appTarget} no macOS.`,
+          };
+        }
+        return { status: "ok", reply: `Abrindo ${matchedName || appTarget}.` };
+      }
+
+      if (platform === "linux") {
+        if (!target && query === "explorador") {
+          if (ctx.dryRun) {
+            return { status: "ok", reply: "Abriria gerenciador de arquivos." };
+          }
+          const res = await execFileSafe("xdg-open", [os.homedir()], {}, execFn);
+          if (!res.ok) {
+            return {
+              status: "error",
+              reply: res.missing
+                ? "Instale 'xdg-utils' (xdg-open) para abrir pastas no Linux."
+                : "Não consegui abrir o gerenciador de arquivos no Linux.",
+            };
+          }
+          return { status: "ok", reply: "Abrindo gerenciador de arquivos." };
+        }
+        const appTarget = target || LINUX_ALIASES[query] || query;
+        if (!appTarget) {
+          return { status: "error", reply: "Não entendi qual aplicativo abrir." };
+        }
+        if (ctx.dryRun) {
+          return { status: "ok", reply: `Abriria ${matchedName || appTarget} (${appTarget}).` };
+        }
+        const res = await execFileSafe(appTarget, [], {}, execFn);
+        if (!res.ok) {
+          return {
+            status: "error",
+            reply: `Não encontrei ou não consegui abrir ${matchedName || appTarget} no Linux.`,
+          };
+        }
+        return { status: "ok", reply: `Abrindo ${matchedName || appTarget}.` };
+      }
+
+      return { status: "error", reply: `Sistema operacional não suportado: ${platform}.` };
     }
 
     if (!target && query === "whatsapp") {

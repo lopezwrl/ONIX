@@ -27,10 +27,11 @@ from python.audio.tts_piper import PiperTTS
 from python.audio.voice_pipeline import VoicePipeline
 from python.bridge.ws_client import BrainClient
 from python.config import load_config
+from python.security.guardrails import AuditLogger, EmergencyStopController, GuardrailManager
 from python.security.vault import SecretVault
 from python.stt.vosk_engine import VoskEngine
 from python.stt.whisper_engine import WhisperEngine
-from python.ui.hotkey import GlobalHotkeyFilter
+from python.ui.hotkey import CrossPlatformEmergencyHotkey
 from python.ui.orb_window import FloatingOrbWindow
 from python.ui.states import OrbState
 from python.voiceprint.speaker_id import SpeakerVerifier
@@ -92,6 +93,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ephemeral-keys",
         action="store_true",
         help="Usa chaves efêmeras em memória (apenas para testes sem acesso ao cofre)",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Executa o diagnóstico de ambiente (doctor.py) e encerra",
+    )
+    parser.add_argument(
+        "--skip-doctor",
+        action="store_true",
+        help="Ignora o auto-diagnóstico no primeiro início",
+    )
+    parser.add_argument(
+        "--no-network",
+        action="store_true",
+        help="Repassado ao --doctor: ignora testes de rede e validação online da chave",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Repassado ao --doctor: modo rápido sem testes lentos",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Repassado ao --doctor: imprime o relatório em JSON",
     )
     return parser.parse_args(argv)
 
@@ -225,21 +251,111 @@ def _setup_logging() -> None:
     )
 
 
+def _load_env() -> None:
+    """Carrega variáveis de .env na raiz sem sobrescrever variáveis já definidas."""
+    env_path = ROOT_DIR / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    had_gemini_key = "GEMINI_API_KEY" in os.environ
+    load_dotenv(dotenv_path=env_path, override=False)
+    if not had_gemini_key and os.environ.get("GEMINI_API_KEY", "").strip() == "":
+        os.environ.pop("GEMINI_API_KEY", None)
+
+
+def _run_first_start_doctor(args: argparse.Namespace) -> dict[str, object] | None:
+    """Executa diagnóstico rápido apenas no primeiro início normal (sem --auto-exit/--no-models)."""
+    if args.skip_doctor or args.auto_exit > 0 or args.no_models:
+        return None
+    marker = ROOT_DIR / "data" / ".first_run_ok"
+    if marker.exists():
+        return None
+
+    logger = logging.getLogger("onix.doctor")
+    try:
+        import doctor as doctor_mod
+
+        report = doctor_mod.run_doctor(
+            quick=True,
+            check_network=False,
+            root_dir=ROOT_DIR,
+            write_log=True,
+        )
+    except Exception as exc:
+        logger.warning("Falha ao executar diagnóstico inicial (doctor.py): %s", exc)
+        return None
+
+    summary = report.get("summary", {})
+    logger.info(
+        "Diagnóstico inicial: %s OK, %s aviso(s), %s erro(s), %s pulado(s).",
+        summary.get("ok", 0),
+        summary.get("warn", 0),
+        summary.get("fail", 0),
+        summary.get("skip", 0),
+    )
+    for chk in report.get("checks", []):
+        if chk.get("status") == "fail":
+            log_fn = logger.error if chk.get("critical") else logger.warning
+            log_fn(
+                "Diagnóstico [%s]: %s | Solução: %s",
+                chk.get("name"),
+                chk.get("detail"),
+                chk.get("solution") or "Consulte logs/doctor.log",
+            )
+
+    if report.get("critical_ok"):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(report.get("timestamp", "ok")) + "\n", encoding="utf-8")
+    else:
+        print(
+            "[AVISO] Diagnóstico inicial do Ônix detectou pendências críticas. "
+            "Execute 'python doctor.py' ou veja logs/doctor.log.",
+            file=sys.stderr,
+        )
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
+    _load_env()
     args = parse_args(argv)
     _setup_logging()
+    if args.doctor:
+        import doctor as doctor_mod
+
+        doctor_argv: list[str] = []
+        if args.no_network:
+            doctor_argv.append("--no-network")
+        if args.quick:
+            doctor_argv.append("--quick")
+        if args.json:
+            doctor_argv.append("--json")
+        return doctor_mod.main(doctor_argv)
+
+    first_run_report = _run_first_start_doctor(args)
     config = load_config()
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
     vault = SecretVault()
+    audit_logger = AuditLogger(log_path=ROOT_DIR / "logs" / "actions_audit.jsonl")
+    emergency_controller = EmergencyStopController(audit_logger=audit_logger)
+    guardrail_manager = GuardrailManager(
+        audit_logger=audit_logger,
+        emergency_controller=emergency_controller,
+    )
     state: dict[str, object] = {
         "brain_proc": None,
         "brain_client": None,
         "mic_monitor": None,
         "pipeline": None,
         "shutting_down": False,
+        "audit_logger": audit_logger,
+        "emergency_controller": emergency_controller,
+        "guardrail_manager": guardrail_manager,
     }
 
     def quit_app() -> None:
@@ -269,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
                 brain_proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 brain_proc.kill()
-        hotkey_filter.unregister()
+        emergency_hotkey.unregister()
         orb.cleanup()
         app.quit()
 
@@ -287,15 +403,40 @@ def main(argv: list[str] | None = None) -> int:
 
     hotkey_combo = str(config.get("ui", {}).get("emergency_hotkey", "Ctrl+Alt+Shift+K"))
 
+    def _on_emergency_stop_cb() -> None:
+        pipeline = state.get("pipeline")
+        if pipeline is not None:
+            try:
+                pipeline.tts.stop()  # type: ignore[union-attr]
+                pipeline._continuous_mode.clear()  # type: ignore[union-attr]
+                if pipeline.gemini_live is not None:  # type: ignore[union-attr]
+                    pipeline.gemini_live.stop()  # type: ignore[union-attr]
+            except Exception:
+                pass
+        orb.pause_requested.emit()
+
+    emergency_controller.register_callback(_on_emergency_stop_cb)
+
     def emergency_kill() -> None:
+        emergency_controller.trigger(reason=f"hotkey:{hotkey_combo}")
+        pipeline = state["pipeline"]
+        if pipeline is not None:
+            try:
+                pipeline.stop()  # type: ignore[union-attr]
+            except Exception:
+                pass
         brain_proc = state["brain_proc"]
         if isinstance(brain_proc, subprocess.Popen) and brain_proc.poll() is None:
             brain_proc.kill()
         os._exit(0)
 
-    hotkey_filter = GlobalHotkeyFilter(hotkey_id=1, on_trigger=emergency_kill)
-    if hotkey_filter.register(hotkey_combo):
-        app.installNativeEventFilter(hotkey_filter)
+    emergency_hotkey = CrossPlatformEmergencyHotkey(
+        on_trigger=emergency_kill,
+        combo=hotkey_combo,
+        parent=orb,
+        hotkey_id=1,
+    )
+    emergency_hotkey.register(app=app, parent=orb)
 
     signal.signal(signal.SIGINT, lambda *_: quit_app())
 
@@ -340,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
                 request_pin=pin_bridge.request_pin,
                 on_quit_app=lambda: orb.quit_requested.emit(),
                 whisper_engine=whisper_engine,  # type: ignore[arg-type]
+                emergency_controller=emergency_controller,
             )
             state["pipeline"] = pipeline
             orb.quit_requested.connect(quit_app)
@@ -398,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
             wake_word=str(stt_cfg.get("wake_word", "computador")),
             wake_words=list(stt_cfg.get("wake_words", ["computador", "assistente"])),
             emergency_phrase=str(stt_cfg.get("emergency_phrase", "silêncio total")),
+            emergency_phrases=list(stt_cfg.get("emergency_phrases", [])) or None,
             openwakeword_model_path=stt_cfg.get("openwakeword_model_path") or None,
         )
         verifier = SpeakerVerifier(
@@ -469,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
     brain_proc = state["brain_proc"]
     if isinstance(brain_proc, subprocess.Popen) and brain_proc.poll() is None:
         brain_proc.terminate()
-    hotkey_filter.unregister()
+    emergency_hotkey.unregister()
     orb.cleanup()
     return exit_code
 

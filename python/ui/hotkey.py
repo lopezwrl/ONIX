@@ -1,4 +1,4 @@
-"""Lightweight Windows global emergency hotkey using user32 RegisterHotKey."""
+"""Emergency global hotkey (Win32 RegisterHotKey on Windows + Qt QShortcut fallback elsewhere)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import sys
 from collections.abc import Callable
 from ctypes import wintypes
 
-from PyQt6.QtCore import QAbstractNativeEventFilter, QByteArray
+from PyQt6.QtCore import QAbstractNativeEventFilter, QByteArray, QCoreApplication, Qt
+from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtWidgets import QWidget
 
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
@@ -89,3 +91,97 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
             self.on_trigger()
             return True, 0
         return False, 0
+
+
+class CrossPlatformEmergencyHotkey:
+    """Cross-platform emergency hotkey: Win32 native filter on Windows, QShortcut fallback elsewhere."""
+
+    def __init__(
+        self,
+        on_trigger: Callable[[], None],
+        combo: str = "Ctrl+Alt+Shift+K",
+        parent: QWidget | None = None,
+        hotkey_id: int = 1,
+        platform_name: str | None = None,
+    ) -> None:
+        self.on_trigger = on_trigger
+        self.combo = combo
+        self.parent = parent
+        self.hotkey_id = hotkey_id
+        self._platform = platform_name
+        self._win_filter: GlobalHotkeyFilter | None = None
+        self._app: QCoreApplication | None = None
+        self._shortcut: QShortcut | None = None
+        self.backend: str | None = None
+        self._registered = False
+
+    @property
+    def is_registered(self) -> bool:
+        return self._registered
+
+    def register(
+        self,
+        combo: str | None = None,
+        *,
+        app: QCoreApplication | None = None,
+        parent: QWidget | None = None,
+    ) -> bool:
+        self.unregister()
+        active_combo = (combo or self.combo).strip()
+        if not active_combo:
+            return False
+        self.combo = active_combo
+        target_parent = parent if parent is not None else self.parent
+        current_platform = self._platform or sys.platform
+
+        if current_platform == "win32":
+            win_filter = GlobalHotkeyFilter(hotkey_id=self.hotkey_id, on_trigger=self.on_trigger)
+            if win_filter.register(active_combo):
+                self._win_filter = win_filter
+                target_app = app or QCoreApplication.instance()
+                if target_app is not None:
+                    target_app.installNativeEventFilter(win_filter)
+                    self._app = target_app
+                self.backend = "win32"
+                self._registered = True
+                return True
+
+        if target_parent is None:
+            return False
+
+        seq = QKeySequence(active_combo)
+        if seq.isEmpty():
+            return False
+
+        shortcut = QShortcut(seq, target_parent)
+        shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        shortcut.activated.connect(self.on_trigger)
+        self._shortcut = shortcut
+        self.backend = "qshortcut"
+        self._registered = True
+        return True
+
+    def unregister(self) -> None:
+        if self._win_filter is not None:
+            if self._app is not None:
+                try:
+                    self._app.removeNativeEventFilter(self._win_filter)
+                except Exception:
+                    pass
+                self._app = None
+            self._win_filter.unregister()
+            self._win_filter = None
+
+        if self._shortcut is not None:
+            try:
+                self._shortcut.setEnabled(False)
+                self._shortcut.setParent(None)
+            except Exception:
+                pass
+            self._shortcut = None
+
+        self.backend = None
+        self._registered = False
+
+    def trigger(self) -> None:
+        self.on_trigger()

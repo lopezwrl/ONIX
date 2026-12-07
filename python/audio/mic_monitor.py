@@ -141,6 +141,8 @@ class MicMonitor:
         self._last_callback_at: float = 0.0
         self._chunk_callback: Callable[[np.ndarray], None] | None = None
         self._device_snapshot: tuple[Any, ...] | None = None
+        self._retry_backoff_sec: float = 5.0
+        self._next_retry_at: float = 0.0
         with AUDIO_DEVICE_LOCK:
             _REGISTERED_MONITORS.add(self)
 
@@ -179,14 +181,57 @@ class MicMonitor:
         if cb is not None:
             cb(mono.copy())
 
+    def _resolve_input_device(self) -> int | str | None:
+        """Return configured device, or fall back to an active input device if default is -1."""
+        if self.device is not None:
+            return self.device
+        query = getattr(sd, "query_devices", None)
+        if not callable(query):
+            return None
+        try:
+            devs = query()
+        except Exception:
+            return None
+        if not isinstance(devs, (list, tuple)):
+            return None
+
+        default_obj = getattr(sd, "default", None)
+        raw_default = getattr(default_obj, "device", None) if default_obj is not None else None
+        default_in: int | None = None
+        try:
+            if isinstance(raw_default, (list, tuple)) and len(raw_default) >= 1:
+                default_in = int(raw_default[0])
+            elif raw_default is not None:
+                default_in = int(raw_default)
+        except (TypeError, ValueError):
+            default_in = None
+
+        if default_in is not None and 0 <= default_in < len(devs):
+            entry = devs[default_in]
+            if isinstance(entry, dict) and int(entry.get("max_input_channels", 0)) > 0:
+                return None
+
+        # Default input is -1 / invalid: pick first real input device if available
+        fallback_idx: int | None = None
+        for idx, entry in enumerate(devs):
+            if not isinstance(entry, dict) or int(entry.get("max_input_channels", 0)) <= 0:
+                continue
+            if fallback_idx is None:
+                fallback_idx = idx
+            name = str(entry.get("name", "")).lower()
+            if "mapeador" not in name and "sound mapper" not in name and "primário" not in name and "primary" not in name:
+                return idx
+        return fallback_idx
+
     def _open_stream(self) -> None:
         with AUDIO_DEVICE_LOCK:
+            target_device = self._resolve_input_device()
             self._stream = sd.InputStream(
                 samplerate=self.sample_rate,
                 blocksize=self.block_size,
                 channels=1,
                 dtype="float32",
-                device=self.device,
+                device=target_device,
                 callback=self._audio_callback,
             )
             self._stream.start()
@@ -211,7 +256,7 @@ class MicMonitor:
                     self._last_error = str(exc)
                 return False
 
-    def start(self) -> bool:
+    def start(self, *, allow_refresh: bool = True) -> bool:
         """Start microphone input stream. Redetects devices automatically if opening fails."""
         with AUDIO_DEVICE_LOCK:
             if self._stream is not None:
@@ -219,12 +264,15 @@ class MicMonitor:
             current_snapshot = _snapshot_audio_devices()
             with self._lock:
                 prev_snapshot = self._device_snapshot
+            refreshed_once = not allow_refresh
             if (
-                prev_snapshot is not None
+                allow_refresh
+                and prev_snapshot is not None
                 and current_snapshot is not None
                 and current_snapshot != prev_snapshot
             ):
                 refresh_audio_devices()
+                refreshed_once = True
                 current_snapshot = _snapshot_audio_devices()
             try:
                 self._open_stream()
@@ -233,27 +281,41 @@ class MicMonitor:
                     self._paused = False
                     self._last_callback_at = time.monotonic()
                     self._device_snapshot = current_snapshot
+                    self._retry_backoff_sec = 5.0
+                    self._next_retry_at = 0.0
                 return True
             except Exception as first_exc:
                 self._stream = None
-                logger.warning(
-                    "[MIC] Falha ao abrir microfone (%s); tentando redetectar dispositivos.",
-                    first_exc,
-                )
-                refresh_audio_devices()
-                try:
-                    self._open_stream()
-                    with self._lock:
-                        self._last_error = None
-                        self._paused = False
-                        self._last_callback_at = time.monotonic()
-                        self._device_snapshot = _snapshot_audio_devices()
-                    return True
-                except Exception as exc:
-                    self._stream = None
-                    with self._lock:
-                        self._last_error = str(exc)
-                    return False
+                if not refreshed_once:
+                    logger.warning(
+                        "[MIC] Falha ao abrir microfone (%s); tentando redetectar dispositivos.",
+                        first_exc,
+                    )
+                    refresh_audio_devices()
+                    try:
+                        self._open_stream()
+                        with self._lock:
+                            self._last_error = None
+                            self._paused = False
+                            self._last_callback_at = time.monotonic()
+                            self._device_snapshot = _snapshot_audio_devices()
+                            self._retry_backoff_sec = 5.0
+                            self._next_retry_at = 0.0
+                        return True
+                    except Exception as exc:
+                        self._stream = None
+                        with self._lock:
+                            self._last_error = str(exc)
+                            self._device_snapshot = _snapshot_audio_devices()
+                            self._next_retry_at = time.monotonic() + self._retry_backoff_sec
+                            self._retry_backoff_sec = min(30.0, self._retry_backoff_sec * 2.0)
+                        return False
+                with self._lock:
+                    self._last_error = str(first_exc)
+                    self._device_snapshot = current_snapshot
+                    self._next_retry_at = time.monotonic() + self._retry_backoff_sec
+                    self._retry_backoff_sec = min(30.0, self._retry_backoff_sec * 2.0)
+                return False
 
     def stop(self) -> None:
         """Stop and close the microphone stream safely even if device was unplugged."""
@@ -307,21 +369,27 @@ class MicMonitor:
                     return True
                 last_cb = self._last_callback_at
                 prev_snapshot = self._device_snapshot
+                next_retry_at = self._next_retry_at
             stream = self._stream
-            if stream is None:
-                refresh_audio_devices()
-                return self.start()
             current_snapshot = _snapshot_audio_devices()
             devices_changed = (
                 prev_snapshot is not None
                 and current_snapshot is not None
                 and current_snapshot != prev_snapshot
             )
+            if stream is None:
+                if devices_changed:
+                    logger.info("[MIC] Mudança de dispositivo de áudio detectada; tentando reabrir.")
+                    refresh_audio_devices()
+                    return self.start(allow_refresh=False)
+                if time.monotonic() < next_retry_at:
+                    return False
+                return self.start(allow_refresh=True)
             if devices_changed:
                 logger.info("[MIC] Mudança de dispositivo de áudio detectada; reabrindo stream.")
                 self.stop()
                 refresh_audio_devices()
-                return self.start()
+                return self.start(allow_refresh=False)
             try:
                 active = bool(stream.active)
             except Exception:
@@ -329,5 +397,5 @@ class MicMonitor:
             if not active or (last_cb > 0.0 and (time.monotonic() - last_cb) > stale_after_sec):
                 self.stop()
                 refresh_audio_devices()
-                return self.start()
+                return self.start(allow_refresh=False)
             return True

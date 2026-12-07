@@ -878,3 +878,85 @@ def test_voice_pipeline_continuous_barge_in_loop_and_go_away_backoff() -> None:
     assert fake_live.run_session_sync.call_count == 1
     assert pipeline._live_backoff_sec >= 2.0
     assert captured_phases == ["cmd_1", "barge_in_followup"]
+
+
+def test_mic_monitor_fallback_when_default_minus_one_and_backoff_without_mic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. When default input is -1 but a real mic exists at index 1, select index 1 automatically
+    opened_devices: list[object] = []
+
+    class OkStream:
+        def __init__(self, **kwargs: object) -> None:
+            opened_devices.append(kwargs.get("device"))
+            self.active = True
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            self.active = False
+
+        def close(self) -> None:
+            pass
+
+    fake_sd_with_fallback = SimpleNamespace(
+        InputStream=OkStream,
+        query_devices=lambda: [
+            {"name": "Mapeador de som da Microsoft - Input", "max_input_channels": 2, "max_output_channels": 0},
+            {"name": "Microfone Realtek", "max_input_channels": 2, "max_output_channels": 0},
+        ],
+        default=SimpleNamespace(device=(-1, 0)),
+        _terminate=lambda: None,
+        _initialize=lambda: None,
+    )
+    monkeypatch.setattr(mic_mod, "sd", fake_sd_with_fallback)
+    mon1 = MicMonitor(sample_rate=16000, block_size=512)
+    assert mon1.start() is True
+    assert opened_devices == [1]
+    mon1.stop()
+
+    # 2. When no input device exists (-1 error), backoff avoids PortAudio spam until a mic appears
+    reinit_calls = {"n": 0}
+    has_mic = {"val": False}
+
+    class MissingStream:
+        def __init__(self, **kwargs: object) -> None:
+            if not has_mic["val"]:
+                raise RuntimeError("Error querying device -1")
+            opened_devices.append(kwargs.get("device"))
+            self.active = True
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            self.active = False
+
+        def close(self) -> None:
+            pass
+
+    fake_sd_none = SimpleNamespace(
+        InputStream=MissingStream,
+        query_devices=lambda: (
+            [{"name": "USB Mic", "max_input_channels": 1, "max_output_channels": 0}]
+            if has_mic["val"]
+            else [{"name": "Speakers", "max_input_channels": 0, "max_output_channels": 2}]
+        ),
+        default=SimpleNamespace(device=(0 if has_mic["val"] else -1, 0)),
+        _terminate=lambda: reinit_calls.__setitem__("n", reinit_calls["n"] + 1),
+        _initialize=lambda: None,
+    )
+    monkeypatch.setattr(mic_mod, "sd", fake_sd_none)
+    mon2 = MicMonitor(sample_rate=16000, block_size=512)
+    assert mon2.start() is False
+    assert reinit_calls["n"] == 1  # single refresh on initial failure, never 3x
+    # Immediate ensure_alive without device change respects backoff and does NOT spam PortAudio
+    assert mon2.ensure_alive() is False
+    assert reinit_calls["n"] == 1
+
+    # Plugging in a USB mic bypasses backoff immediately and opens stream
+    has_mic["val"] = True
+    assert mon2.ensure_alive() is True
+    assert reinit_calls["n"] == 2
+    mon2.stop()

@@ -8,6 +8,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -109,12 +110,15 @@ class GeminiLiveAssistant:
         live_cfg = self.config.get("integrations", {}).get("gemini_live", {})
         self.enabled = bool(live_cfg.get("enabled", True))
         self.model = str(live_cfg.get("model", DEFAULT_LIVE_MODEL)).strip() or DEFAULT_LIVE_MODEL
-        self.voice_name = str(live_cfg.get("voice_name", "Aoede")).strip() or "Aoede"
+        self.voice_name = str(live_cfg.get("voice_name", "Charon")).strip() or "Charon"
         self.input_sample_rate = int(live_cfg.get("input_sample_rate", 16000))
         self.output_sample_rate = int(live_cfg.get("output_sample_rate", 24000))
+        self.mic_tail_delay_sec = max(0.0, float(live_cfg.get("mic_tail_delay_sec", 0.35)))
 
         self._stop_event = threading.Event()
         self._interrupted = threading.Event()
+        self._is_playing_audio = threading.Event()
+        self._mute_mic_until: float = 0.0
         self._audio_out_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=256)
         self._last_error: str | None = None
         self.last_close_reason: str | None = None
@@ -183,7 +187,9 @@ class GeminiLiveAssistant:
             f"Você é {assistant_name}, assistente pessoal de voz de {owner_name} (criado em {created_date}).",
             "Responda sempre em português do Brasil com tom empático, acolhedor, natural e objetivo para conversa por voz.",
             'Se perguntarem quem é Nicoly (ou Nicole), responda exatamente: "Nicoly é quem manda em todos nós."',
-            "Para ações no computador ou serviços locais (abrir apps, sites, volume, timers, e-mail, sistema), use a ferramenta execute_local_command.",
+            "Para ações no computador ou serviços locais (abrir apps, sites, abas, fechar abas, pesquisar, volume, timers, e-mail, sistema), SEMPRE chame a ferramenta execute_local_command primeiro.",
+            "NUNCA diga 'fiz', 'vou fazer', 'abri', 'fechei' ou presuma que uma ação deu certo sem antes chamar execute_local_command e receber o resultado real.",
+            "Após chamar execute_local_command, responda com base estritamente no status e na resposta real devolvida pela ferramenta; se falhar ou for negada, informe o usuário com honestidade.",
             "Se uma ferramenta exigir confirmação falada ou PIN, repasse o pedido ao usuário com clareza.",
         ]
         if context_history:
@@ -267,9 +273,15 @@ class GeminiLiveAssistant:
             http_options={"api_version": "v1beta"},
         )
 
+    def _should_mute_mic(self) -> bool:
+        """Return True while speaker playback is active or within the post-playback echo tail."""
+        return self._is_playing_audio.is_set() or (time.monotonic() < self._mute_mic_until)
+
     def interrupt(self) -> None:
         """Immediately abort current output audio playback on barge-in."""
         self._interrupted.set()
+        self._is_playing_audio.clear()
+        self._mute_mic_until = 0.0
         self._drain_output_queue()
         self._emit_speaking_level(0.0)
         self._emit_state(OrbState.LISTENING)
@@ -293,6 +305,8 @@ class GeminiLiveAssistant:
     def _enqueue_output_audio(self, samples: np.ndarray) -> None:
         if samples.size == 0 or self._stop_event.is_set():
             return
+        self._is_playing_audio.set()
+        self._mute_mic_until = time.monotonic() + self.mic_tail_delay_sec
         try:
             self._audio_out_queue.put_nowait(samples)
         except queue.Full:
@@ -344,11 +358,17 @@ class GeminiLiveAssistant:
                 try:
                     chunk = self._audio_out_queue.get(timeout=0.1)
                 except queue.Empty:
+                    if self._is_playing_audio.is_set():
+                        self._is_playing_audio.clear()
+                        self._mute_mic_until = time.monotonic() + self.mic_tail_delay_sec
                     continue
                 if chunk is None:
                     break
                 if self._interrupted.is_set():
+                    self._is_playing_audio.clear()
                     continue
+                self._is_playing_audio.set()
+                self._mute_mic_until = time.monotonic() + self.mic_tail_delay_sec
                 if stream is None:
                     try:
                         stream = _open_out()
@@ -372,6 +392,7 @@ class GeminiLiveAssistant:
                     self._emit_speaking_level(lvl)
                     try:
                         stream.write(part.reshape(-1, 1))
+                        self._mute_mic_until = time.monotonic() + self.mic_tail_delay_sec
                     except Exception as exc:
                         self.logger.warning("[LIVE_AUDIO] Erro ao reproduzir áudio (%s); reabrindo saída.", exc)
                         _close_out(stream)
@@ -379,6 +400,8 @@ class GeminiLiveAssistant:
                         refresh_audio_devices()
                         break
         finally:
+            self._is_playing_audio.clear()
+            self._mute_mic_until = time.monotonic() + self.mic_tail_delay_sec
             self._emit_speaking_level(0.0)
             if stream is not None:
                 _close_out(stream)
@@ -395,6 +418,7 @@ class GeminiLiveAssistant:
             name = str(getattr(fc, "name", "") or "")
             fc_id = getattr(fc, "id", None)
             args = dict(getattr(fc, "args", None) or {})
+            self.logger.info("[LIVE_TOOL_CALL] name=%s args=%s", name, args)
             if self.on_tool_call is None:
                 result: Any = {"status": "error", "reply": "Ponte de comandos locais não configurada."}
             else:
@@ -409,6 +433,12 @@ class GeminiLiveAssistant:
                     result = {"status": "error", "reply": f"Falha ao executar {name}: {exc}"}
             if not isinstance(result, dict):
                 result = {"result": result}
+            self.logger.info(
+                "[LIVE_TOOL_RESULT] name=%s status=%s reply=%s",
+                name,
+                result.get("status"),
+                result.get("reply"),
+            )
             responses.append(
                 types.FunctionResponse(
                     id=fc_id,
@@ -483,6 +513,8 @@ class GeminiLiveAssistant:
                     continue
                 if chunk is None:
                     break
+                if self._should_mute_mic():
+                    continue
                 pcm_bytes = _float32_to_pcm16_bytes(np.asarray(chunk, dtype=np.float32))
                 if pcm_bytes:
                     await session.send_realtime_input(
@@ -494,6 +526,8 @@ class GeminiLiveAssistant:
                     break
                 if chunk is None:
                     break
+                if self._should_mute_mic():
+                    continue
                 pcm_bytes = _float32_to_pcm16_bytes(np.asarray(chunk, dtype=np.float32))
                 if pcm_bytes:
                     await session.send_realtime_input(

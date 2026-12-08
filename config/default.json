@@ -91,11 +91,12 @@
       "model": "auto"
     },
     "gemini_live": {
-      "enabled": true,
+      "enabled": false,
       "model": "gemini-4-live",
-      "voice_name": "Aoede",
+      "voice_name": "Charon",
       "input_sample_rate": 16000,
-      "output_sample_rate": 24000
+      "output_sample_rate": 24000,
+      "mic_tail_delay_sec": 0.35
     },
     "gemini_cli": {
       "enabled": true,

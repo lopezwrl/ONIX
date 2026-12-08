@@ -960,3 +960,25 @@ def test_mic_monitor_fallback_when_default_minus_one_and_backoff_without_mic(
     assert mon2.ensure_alive() is True
     assert reinit_calls["n"] == 2
     mon2.stop()
+
+
+def test_gemini_live_mic_gating_voice_and_tool_logging(tmp_path: Path) -> None:
+    log_file = tmp_path / "live_gate.log"
+    live = GeminiLiveAssistant(
+        config={"integrations": {"gemini_live": {"enabled": True, "mic_tail_delay_sec": 0.25}}},
+        api_key="test-key",
+        log_path=log_file,
+    )
+    assert live.voice_name == "Charon"
+    assert live._should_mute_mic() is False
+
+    live._enqueue_output_audio(np.ones(128, dtype=np.float32))
+    assert live._should_mute_mic() is True
+
+    live.interrupt()
+    assert live._should_mute_mic() is False
+
+    instr = live.build_system_instruction()
+    assert "execute_local_command" in instr
+    assert "NUNCA" in instr
+

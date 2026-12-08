@@ -92,6 +92,7 @@ export async function interpretWithGemini({
   fetchFn = fetch,
   systemProfile = null,
   history = [],
+  sessionState = null,
 }) {
   const gemCfg = config?.integrations?.gemini || {};
   if (gemCfg.enabled === false) {
@@ -116,6 +117,12 @@ export async function interpretWithGemini({
   const ownerName = profile.owner_name || "Loreny";
   const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
   const installedNames = Object.keys(systemProfile?.installedApps || {}).slice(0, 40);
+  const stateParts = [];
+  if (sessionState?.currentMedia) stateParts.push(`Mídia atual: ${sessionState.currentMedia}`);
+  if (sessionState?.openSites?.length) stateParts.push(`Sites abertos: ${sessionState.openSites.slice(-4).join(", ")}`);
+  if (sessionState?.openApps?.length) stateParts.push(`Apps abertos: ${sessionState.openApps.slice(-4).join(", ")}`);
+  const stateLine = stateParts.length ? `Estado atual da sessão: ${stateParts.join(" | ")}.` : "";
+
   const systemPrompt = [
     `Você é ${assistantName}, o assistente pessoal de ${ownerName} (GitHub: ${ghRepo}, criado em ${profile.created_date || "2026-12-06"}).`,
     "Sua personalidade é empática, atenciosa, acolhedora e proativa: demonstre cuidado com Loreny, entenda o contexto emocional e responda de forma humana e natural em português.",
@@ -125,7 +132,13 @@ export async function interpretWithGemini({
     installedNames.length
       ? `Apps instalados no PC (use pluginName="open_app"): ${installedNames.join(", ")}.`
       : "",
+    stateLine,
     `Navegador padrão: ${systemProfile?.defaultBrowser || "brave"}. Para sites não instalados (como YouTube Music, Gmail, GitHub), use pluginName="open_browser".`,
+    "Regras de interpretação de intenção:",
+    "- Se já houver mídia/YouTube Music aberto na sessão e o usuário disser 'coloca para tocar', 'pausa', 'pula', 'próxima', 'de novo', use pluginName='media_control' (não reabra o site).",
+    "- Se o pedido for ambíguo ou faltar dado essencial (ex.: 'manda mensagem' sem contato/texto), use pluginName='answer' com UMA pergunta curta de esclarecimento em vez de chutar.",
+    "- Nunca use palavras soltas da frase ('Poderia', 'Coloque', 'alguma', 'música') como parâmetro args.query. Para música aleatória ou sem nome específico, use args={site:'youtube music'} sem query.",
+    "- Para ações (não 'answer'), não invente detalhes nem afirme que já terminou antes da execução real; o sistema falará o resultado real retornado pela ferramenta.",
     "Responda EXCLUSIVAMENTE com JSON válido (ação única ou lista de até 4 ações para pedidos compostos):",
     '{"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta curta em português>"}',
     'Ou composto: {"actions":[{"pluginName":"...","args":{},"reply":"..."}],"reply":"..."}',

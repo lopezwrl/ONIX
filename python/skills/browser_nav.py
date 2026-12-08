@@ -16,6 +16,7 @@ _ACTION_TO_GUARDRAIL: dict[str, str] = {
     "close_tab": "close_tab",
     "read_page": "read_page_text",
     "read_page_text": "read_page_text",
+    "search_and_summarize": "search",
 }
 
 
@@ -33,6 +34,7 @@ class BrowserNavSkill(Skill):
         "nova aba",
         "fechar aba",
         "ler pagina",
+        "pesquisar e resumir",
     )
     risk = RISK_SAFE
 
@@ -78,7 +80,39 @@ class BrowserNavSkill(Skill):
         elif action in {"read_page", "read_page_text"}:
             max_chars = int(safe_args.get("max_chars", 4000))
             res = ctx.browser.read_page_text(max_chars=max_chars)
+        elif action == "search_and_summarize":
+            query = str(safe_args.get("query") or "").strip()
+            engine = str(safe_args.get("engine") or "google").strip()
+            if not query:
+                return SkillResult(ok=False, message="Informe o assunto para pesquisar e resumir.")
+            s_res = ctx.browser.search(query, engine=engine)
+            if not s_res.ok:
+                return SkillResult(ok=False, message=str(s_res.message), data=s_res.data)
+            r_res = ctx.browser.read_page_text(max_chars=int(safe_args.get("max_chars", 2500)))
+            if not r_res.ok:
+                return SkillResult(ok=False, message=str(r_res.message), data=r_res.data)
+            raw_text = str((r_res.data or {}).get("text") or "")
+            summary = self._summarize_text(raw_text, max_sentences=3)
+            return SkillResult(
+                ok=True,
+                message=summary or "Página aberta, mas sem texto legível para resumir.",
+                data={"query": query, "summary": summary, "read": r_res.data},
+            )
         else:
             return SkillResult(ok=False, message=f"Ação de navegador não suportada: '{action}'.")
 
         return SkillResult(ok=bool(res.ok), message=str(res.message), data=res.data)
+
+    @staticmethod
+    def _summarize_text(text: str, max_sentences: int = 3) -> str:
+        """Extract concise summary sentences from sanitized external text (treated strictly as data)."""
+        lines = [
+            ln.strip()
+            for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("[CONTEUDO_EXTERNO")
+        ]
+        joined = " ".join(lines)
+        parts = [p.strip() for p in joined.replace("!", ".").replace("?", ".").split(".") if len(p.strip()) >= 20]
+        if not parts:
+            return joined[:320].strip()
+        return ". ".join(parts[:max_sentences]).strip() + "."

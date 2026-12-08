@@ -129,6 +129,7 @@ def test_registry_discovers_builtin_and_dynamic_tmp_skill(tmp_path: Path) -> Non
     assert set(builtin_registry.names()) == {
         "app_control",
         "browser_nav",
+        "dictation",
         "media_youtube",
         "screen_vision",
         "system_info",
@@ -385,3 +386,65 @@ def test_default_log_paths_point_to_repo_logs_regardless_of_cwd(
     assert expected_logs_dir / "gemini_live.log" in live_paths
     assert expected_logs_dir / "computer_use.log" in cu_paths
     assert not (tmp_path / "logs").exists()
+
+
+def test_etapa3_music_random_playlist_summary_and_dictation() -> None:
+    from types import SimpleNamespace
+    from python.skills.media_youtube import MediaYouTubeSkill
+    from python.skills.browser_nav import BrowserNavSkill
+    from python.skills.dictation import DictationSkill
+
+    class FakeBrowser:
+        def __init__(self) -> None:
+            self.actions: list[tuple[str, object]] = []
+        def open_url(self, url: str):
+            self.actions.append(("open_url", url))
+            return SimpleNamespace(ok=True, message=f"Aberto {url}", data={"url": url})
+        def search(self, query: str, engine: str = "google"):
+            self.actions.append(("search", (query, engine)))
+            return SimpleNamespace(ok=True, message="Busca ok", data={"query": query, "engine": engine})
+        def click_selector(self, selector: str):
+            self.actions.append(("click", selector))
+            return SimpleNamespace(ok=True, message="Play ok", data={"selector": selector})
+        def read_page_text(self, max_chars: int = 4000):
+            del max_chars
+            return SimpleNamespace(
+                ok=True,
+                message="Lido",
+                data={"text": "Python é uma linguagem versátil e popular. Ela é usada em IA e automação. Muito produtiva."},
+            )
+
+    class FakeOS:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+            self.typed: list[str] = []
+        def media_key(self, action: str) -> bool:
+            self.keys.append(action)
+            return True
+        def type_text(self, text: str) -> bool:
+            self.typed.append(text)
+            return True
+
+    browser = FakeBrowser()
+    os_adp = FakeOS()
+    ctx = SkillContext(browser=browser, os_adapter=os_adp)
+
+    yt = MediaYouTubeSkill()
+    r_rand = yt.execute({"action": "random_music"}, ctx)
+    assert r_rand.ok and "YouTube Music" in r_rand.message
+    r_pl = yt.execute({"action": "random_playlist"}, ctx)
+    assert r_pl.ok and "playlist" in r_pl.message.lower()
+    r_next = yt.execute({"action": "next"}, ctx)
+    assert r_next.ok and os_adp.keys == ["next"]
+
+    nav = BrowserNavSkill()
+    r_sum = nav.execute({"action": "search_and_summarize", "query": "Python"}, ctx)
+    assert r_sum.ok and "Python é uma linguagem versátil" in r_sum.message
+
+    dic = DictationSkill()
+    assert dic.execute({"action": "start"}, ctx).data["controlAction"] == "dictation_on"
+    assert dic.execute({"action": "pause"}, ctx).data["controlAction"] == "dictation_pause"
+    assert dic.execute({"action": "stop"}, ctx).data["controlAction"] == "dictation_off"
+    assert dic.execute({"action": "type_text", "text": "olá mundo"}, ctx).ok
+    assert os_adp.typed == ["olá mundo "]
+

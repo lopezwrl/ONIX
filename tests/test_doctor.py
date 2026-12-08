@@ -318,7 +318,7 @@ def test_run_doctor_writes_log_and_json_cli_without_leaking_key(
 
     captured = capsys.readouterr()
     parsed = json.loads(captured.out)
-    assert parsed["summary"]["total"] == 8
+    assert parsed["summary"]["total"] == 9
     assert parsed["ok"] is True
     assert secret not in captured.out
 

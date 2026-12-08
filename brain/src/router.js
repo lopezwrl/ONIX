@@ -43,6 +43,14 @@ export class CommandRouter {
     this.pendingRequestTtlMs = pendingRequestTtlMs;
     this.pendingRequests = new Map();
     this.activeTimers = [];
+    this.conversationHistory = [];
+    this.sessionState = {
+      currentMedia: null,
+      openApps: [],
+      openSites: [],
+      lastPlugin: null,
+      lastActionAt: null,
+    };
     this.notifications = [];
     this.conversationHistory = [];
     this._lastHealthAlertAt = 0;
@@ -207,8 +215,15 @@ export class CommandRouter {
         }
       }
     }
+    const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
     const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
-    if (match) {
+    const normClean = normalizeText(cleanText);
+    const isExactOrShortOffline = Boolean(
+      match &&
+      (normClean === normalizeText(match.matchedPhrase) ||
+        (!canUseGemini && cleanText.length > 0))
+    );
+    if (isExactOrShortOffline) {
       return this._dispatchPlugin({
         id,
         commandId,
@@ -220,7 +235,7 @@ export class CommandRouter {
     }
 
     // 2. Free-form online Gemini API (if enabled AND key configured)
-    if (this.isIntegrationEnabled("gemini") && process.env.GEMINI_API_KEY) {
+    if (canUseGemini) {
       const gem = await interpretWithGemini({
         transcript: cleanText,
         config: { ...this.config, integrations: { ...this.config.integrations, gemini: { ...this.config?.integrations?.gemini, enabled: true } } },
@@ -230,6 +245,7 @@ export class CommandRouter {
         fetchFn: this.fetchFn,
         systemProfile: this.systemProfile,
         history: this.conversationHistory,
+        sessionState: this.sessionState,
       });
       if (gem.status === "ok") {
         if (gem.isMulti && Array.isArray(gem.actions) && gem.actions.length > 1) {
@@ -268,6 +284,16 @@ export class CommandRouter {
         });
       }
       if (gem.status === "offline") {
+        if (match) {
+          return this._dispatchPlugin({
+            id,
+            commandId,
+            plugin: match.plugin,
+            args: {},
+            matchedPhrase: match.matchedPhrase,
+            rawTranscript: cleanText,
+          });
+        }
         // Optional offline fallback: local tiny LLM if enabled
         const local = await interpretWithLocalLLM({
           transcript: text,
@@ -344,12 +370,17 @@ export class CommandRouter {
       createdAt: Date.now(),
     });
 
+    const customConfirm =
+      typeof plugin.confirmationMessage === "function"
+        ? plugin.confirmationMessage(args || {}, { rawTranscript, transcript: normalizeText(rawTranscript) })
+        : "";
+
     return {
       id,
       status: "needs_confirmation",
       requestId,
       risk: plugin.risk,
-      reply: `Confirma executar ${plugin.description}? Diga sim ou não.`,
+      reply: customConfirm || `Confirma executar ${plugin.description}? Diga sim ou não.`,
     };
   }
 
@@ -505,6 +536,24 @@ export class CommandRouter {
           url: String(res?.url || args?.url || ""),
           label: String(args?.query || args?.title || res?.url || args?.url || ""),
         });
+      }
+      if ((res?.status || "ok") === "ok") {
+        this.sessionState.lastPlugin = plugin.name;
+        this.sessionState.lastActionAt = Date.now();
+        if (plugin.name === "open_browser") {
+          const siteLabel = String(args?.site || res?.url || "").trim();
+          if (siteLabel && !this.sessionState.openSites.includes(siteLabel)) {
+            this.sessionState.openSites.push(siteLabel);
+          }
+          if (args?.query || /music\.youtube|youtube/i.test(String(res?.url || args?.site || ""))) {
+            this.sessionState.currentMedia = String(args?.query || siteLabel || "YouTube Music");
+          }
+        } else if (plugin.name === "open_app" && args?.app) {
+          const appName = String(args.app).trim();
+          if (appName && !this.sessionState.openApps.includes(appName)) {
+            this.sessionState.openApps.push(appName);
+          }
+        }
       }
       const rawReply = String(res?.reply || "").trim();
       const cleanSuggested = String(suggestedReply || "").trim();

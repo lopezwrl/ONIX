@@ -15,9 +15,14 @@ export default {
     "pause",
     "continuar musica",
     "dar play",
+    "coloca para tocar",
+    "colocar para tocar",
+    "bota para tocar",
     "proxima musica",
     "pular musica",
     "musica anterior",
+    "tocar de novo",
+    "repetir musica",
   ],
   risk: "low",
   parametersSchema: {
@@ -32,7 +37,7 @@ export default {
     let action = args?.action;
     if (!action) {
       if (norm.includes("proxima") || norm.includes("pular")) action = "next";
-      else if (norm.includes("anterior")) action = "prev";
+      else if (norm.includes("anterior") || norm.includes("de novo") || norm.includes("repetir")) action = "prev";
       else action = "play_pause";
     }
     if (ctx.dryRun) {

@@ -63,7 +63,11 @@ export default {
       const raw = String(args?.query || ctx.rawTranscript || "");
       const song = raw
         .replace(/^(onix|computador|assistente)?\s*/i, "")
-        .replace(/\b(tocar|toca|colocar|coloca|ouvir|para|pra|uma|musica|no|na|do|youtube music|youtube)\b/gi, " ")
+        .replace(
+          /\b(tocar|toca|toque|colocar|coloca|coloque|botar|bota|ouvir|poderia|pode|quero|por favor|para|pra|uma|um|alguma|algum|musica|música|no|na|do|da|youtube music|youtube)\b/gi,
+          " "
+        )
+        .replace(/[.,!?]+/g, " ")
         .replace(/\s+/g, " ")
         .trim();
       const useYt = norm.includes("youtube") && !norm.includes("youtube music") && !norm.includes("musica");

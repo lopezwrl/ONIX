@@ -35,7 +35,12 @@
     "whisper_dir": "models/whisper",
     "stay_attentive_after_wake": true,
     "listen_timeout_sec": 20.0,
-    "silence_end_sec": 1.1,
+    "silence_end_sec": 0.8,
+    "max_utterance_sec": 30.0,
+    "preroll_ms": 300,
+    "conversation_window_sec": 30.0,
+    "tts_mute_cooldown_sec": 0.30,
+    "vad_threshold": 0.45,
     "openwakeword_model_path": ""
   },
   "tts": {

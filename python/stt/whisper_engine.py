@@ -72,7 +72,8 @@ class WhisperEngine:
             temperature=0.0,
             no_speech_threshold=0.55,
             without_timestamps=True,
-            vad_filter=False,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
             condition_on_previous_text=False,
         )
         texts: list[str] = []

@@ -216,6 +216,13 @@ O módulo `python/security/guardrails.py` aplica proteção em profundidade ante
      ```
    - Se `npm ci` falhar por compilação nativa, tente `npm --prefix brain install` (no Windows pode exigir *Build Tools for Visual Studio*).
 
+6. **Áudio cortando no viva-voz ou troca de voz**
+   - Mantenha `integrations.gemini_live.enabled: false` em `config/default.json` para usar o pipeline local (Silero VAD + Whisper + voz masculina Piper) com anti-eco de 300 ms.
+   - Se ativar o `gemini_live`, `voice_name` padrão é `"Charon"` (masculina) e `mic_tail_delay_sec: 0.35`.
+
+7. **Erro ao criar repositório GitHub via voz (`gh` CLI)**
+   - Instale o GitHub CLI (`cli/cli`) e autentique uma vez com `gh auth login`.
+
 ---
 
 ## Como Rodar os Testes

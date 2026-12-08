@@ -982,3 +982,110 @@ def test_gemini_live_mic_gating_voice_and_tool_logging(tmp_path: Path) -> None:
     assert "execute_local_command" in instr
     assert "NUNCA" in instr
 
+
+def test_etapa1_vad_15s_no_cutoff_anti_echo_and_sleep_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from python.audio.vad import SileroVADDetector
+    from python.audio import voice_pipeline as vp_mod
+
+    vad = SileroVADDetector(threshold=0.45, use_silero=True)
+    assert vad.using_silero is True
+    assert vad.speech_probability(np.zeros(512, dtype=np.float32)) < 0.45
+    vad.reset()
+
+    # Deterministic clock for testing 15s utterance without sleeping 15s
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(vp_mod.time, "monotonic", lambda: fake_now["t"])
+
+    class DummyVosk:
+        is_ready = True
+        def start_command_capture(self) -> None: pass
+        def process_command_chunk(self, _c: np.ndarray): return None
+        def get_command_partial(self) -> str: return ""
+        def finish_command_capture(self):
+            return SimpleNamespace(text="frase longa de quinze segundos completa", confidence=0.9)
+        def reset_wake(self) -> None: pass
+
+    class DummyTTS:
+        is_ready = True
+        def speak(self, _text: str, on_level: object = None) -> bool:
+            return True
+        def stop(self) -> None: pass
+
+    class DummyBrain:
+        is_connected = True
+        def request(self, payload: dict[str, object], timeout: float = 5.0) -> dict[str, object]:
+            del payload, timeout
+            return {"status": "ok", "reply": "Entendido."}
+
+    class DummyVerifier:
+        is_enrolled = False
+        def verify(self, _a: np.ndarray):
+            return SimpleNamespace(enrolled=False, verified=True, score=1.0, reason="disabled")
+
+    class DummyVault:
+        def verify_pin(self, _p: str) -> bool: return False
+
+    states: list[OrbState] = []
+    pipeline = VoicePipeline(
+        config={
+            "stt": {
+                "silence_end_sec": 0.8,
+                "max_utterance_sec": 30.0,
+                "tts_mute_cooldown_sec": 0.30,
+                "conversation_window_sec": 30.0,
+                "barge_in_enabled": False,
+            },
+            "voiceprint": {"enforce_verification": False},
+            "integrations": {"gemini_live": {"enabled": False}},
+        },
+        mic_monitor=None,
+        vosk_engine=DummyVosk(),  # type: ignore[arg-type]
+        speaker_verifier=DummyVerifier(),  # type: ignore[arg-type]
+        tts=DummyTTS(),  # type: ignore[arg-type]
+        brain_client=DummyBrain(),  # type: ignore[arg-type]
+        vault=DummyVault(),  # type: ignore[arg-type]
+        on_state=states.append,
+        on_speaking_level=lambda _l: None,
+        on_emergency_pause=lambda: None,
+        request_pin=lambda _s, _c: (False, "", ""),
+    )
+
+    # 1) Simulate 15 seconds of speech (> 8s timeout_sec) without being cut off at 8s
+    speech_chunk = np.full(512, 0.25, dtype=np.float32)
+    silence_chunk = np.zeros(512, dtype=np.float32)
+    # 10 chunks advancing clock by 1.5s each = 15s of active speech, then 1s silence
+    orig_get = pipeline._queue.get
+    step = {"i": 0}
+
+    def _stepped_get(timeout: float = 0.1) -> np.ndarray:
+        del timeout
+        i = step["i"]
+        step["i"] += 1
+        if i < 10:
+            fake_now["t"] += 1.5  # total 15.0s > 8.0s no-speech timeout
+            return speech_chunk
+        fake_now["t"] += 0.9  # exceeds silence_end_sec=0.8
+        return silence_chunk
+
+    pipeline._queue.get = _stepped_get  # type: ignore[method-assign]
+    text, _, _ = pipeline._listen_utterance(timeout_sec=8.0)
+    pipeline._queue.get = orig_get  # type: ignore[method-assign]
+    assert text == "frase longa de quinze segundos completa"
+    assert pipeline._last_timings["capture_ms"] >= 14000.0
+
+    # 2) Anti-echo 300ms mute after TTS
+    pipeline._speak("Olá", final_state=OrbState.LISTENING)
+    pipeline._enqueue_chunk(speech_chunk)  # within 0.30s -> dropped
+    assert pipeline._queue.empty()
+    fake_now["t"] += 0.35  # past 300ms cooldown -> accepted
+    pipeline._enqueue_chunk(speech_chunk)
+    assert pipeline._queue.qsize() == 1
+    pipeline._drain_queue()
+
+    # 3) "dorme" exits continuous mode
+    pipeline._continuous_mode.set()
+    pipeline._handle_command("dorme", 0.95, np.ones(1600, dtype=np.float32))
+    assert not pipeline._continuous_mode.is_set()
+    assert states[-1] == OrbState.SLEEPING
+
+

@@ -680,6 +680,39 @@ def _write_log(root_dir: Path, report: dict[str, Any]) -> Path:
     return log_path
 
 
+def check_brave_browser() -> dict[str, Any]:
+    """Verifica se o navegador Brave está instalado para abrir YouTube Music/links."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")):
+            if base:
+                candidates.append(Path(base) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe")
+    elif sys.platform == "darwin":
+        candidates.append(Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"))
+    else:
+        for bin_name in ("brave-browser", "brave"):
+            found = shutil.which(bin_name)
+            if found:
+                candidates.append(Path(found))
+    found_path = next((p for p in candidates if p.exists()), None)
+    if found_path:
+        return _make_result(
+            "brave_browser",
+            "Navegador Brave",
+            "ok",
+            f"Brave encontrado em {found_path}.",
+            critical=False,
+        )
+    return _make_result(
+        "brave_browser",
+        "Navegador Brave",
+        "warn",
+        "Brave não encontrado nos caminhos padrão (usará navegador padrão do sistema).",
+        fix="Instale o Brave Browser ou ajuste o navegador padrão do sistema.",
+        critical=False,
+    )
+
+
 def run_doctor(
     *,
     quick: bool = False,
@@ -697,6 +730,7 @@ def run_doctor(
         check_audio_devices(),
         check_screen_and_accessibility(quick=quick),
         check_playwright_chromium(quick=quick),
+        check_brave_browser(),
         check_internet_access(check_network=check_network, quick=quick),
     ]
 

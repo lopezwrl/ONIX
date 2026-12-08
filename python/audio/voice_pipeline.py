@@ -19,7 +19,9 @@ import sounddevice as sd
 from python.ai.gemini_live import GeminiLiveAssistant
 from python.audio.mic_monitor import MicMonitor, compute_normalized_rms
 from python.audio.tts_piper import PiperTTS
+from python.audio.vad import SileroVADDetector
 from python.bridge.ws_client import BrainClient
+from python.os_layer import get_os_adapter
 from python.security.guardrails import EmergencyStopController
 from python.security.vault import SecretVault
 from python.stt.vosk_engine import VoskEngine, normalize_pt
@@ -29,6 +31,7 @@ from python.voiceprint.speaker_id import SpeakerVerifier
 
 CONFIRM_WORDS = ("sim", "confirmo", "confirmar", "pode", "positivo", "autorizo", "ok")
 DENY_WORDS = ("nao", "cancelar", "cancela", "negativo", "pare")
+SLEEP_PHRASES = ("dorme", "pode dormir", "vai dormir", "modo de espera")
 FAST_VOSK_PHRASES = (
     "que horas sao",
     "que dia e hoje",
@@ -129,7 +132,11 @@ class VoicePipeline:
 
         stt_cfg = config.get("stt", {})
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
-        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 2.4))
+        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 0.8))
+        self.max_utterance_sec = float(stt_cfg.get("max_utterance_sec", 30.0))
+        self.preroll_ms = int(stt_cfg.get("preroll_ms", 300))
+        self.conversation_window_sec = float(stt_cfg.get("conversation_window_sec", 30.0))
+        self.tts_mute_cooldown_sec = float(stt_cfg.get("tts_mute_cooldown_sec", 0.30))
         self.stay_attentive_after_wake = bool(stt_cfg.get("stay_attentive_after_wake", True))
         self.idle_checkin_sec = float(stt_cfg.get("idle_checkin_sec", 180.0))
         self.owner_name = str(config.get("profile", {}).get("owner_name", "Loreny"))
@@ -143,11 +150,24 @@ class VoicePipeline:
         vp_cfg = config.get("voiceprint", {})
         self.enforce_verification = bool(vp_cfg.get("enforce_verification", True))
 
+        sample_rate = int(config.get("audio", {}).get("sample_rate", 16000))
+        block_size = max(128, int(config.get("audio", {}).get("block_size", 512)))
+        chunk_ms = (block_size / max(1, sample_rate)) * 1000.0
+        preroll_chunks_max = max(5, int(round(self.preroll_ms / max(1.0, chunk_ms))))
+
         self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=160)
-        self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=65)
+        self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=preroll_chunks_max)
+        self._vad = SileroVADDetector(
+            threshold=float(stt_cfg.get("vad_threshold", 0.45)),
+            use_silero=bool(stt_cfg.get("use_silero_vad", True)),
+        )
         self._manual_trigger = threading.Event()
         self._continuous_mode = threading.Event()
+        self._dictation_active = threading.Event()
+        self._dictation_paused = threading.Event()
         self._is_speaking = threading.Event()
+        self._mute_mic_until: float = 0.0
+        self._last_timings: dict[str, float] = {}
         self._barge_in_hits = 0
         self._barge_in_triggered = threading.Event()
         self._speaking_out_level = 0.0
@@ -304,6 +324,8 @@ class VoicePipeline:
                 except queue.Full:
                     pass
             return
+        if time.monotonic() < self._mute_mic_until:
+            return
         try:
             self._queue.put_nowait(chunk)
         except queue.Full:
@@ -320,14 +342,20 @@ class VoicePipeline:
         self,
         timeout_sec: float,
         preroll_chunks: list[np.ndarray] | None = None,
+        max_utterance_sec: float | None = None,
     ) -> tuple[str, float, np.ndarray]:
         self.vosk.start_command_capture()
-        buffers: list[np.ndarray] = list(preroll_chunks) if preroll_chunks else []
+        self._vad.reset()
+        buffers: list[np.ndarray] = (
+            list(preroll_chunks)
+            if preroll_chunks is not None
+            else list(self._preroll)
+        )
         segments: list[str] = []
         confs: list[float] = []
 
-        # Adaptive speech threshold using 90th-percentile ambient noise so fan hum won't hold mic open
-        recent = list(self._preroll)[-20:]
+        # Adaptive RMS threshold used as fallback when Silero VAD is unavailable
+        recent = list(self._preroll)[-10:]
         ambient_rms = (
             float(np.percentile([compute_normalized_rms(c, noise_floor=0.004, gain=10.0) for c in recent], 90))
             if recent
@@ -335,7 +363,9 @@ class VoicePipeline:
         )
         speech_thresh = max(0.045, min(0.22, ambient_rms * 1.35 + 0.015))
 
+        max_utt = float(max_utterance_sec if max_utterance_sec is not None else self.max_utterance_sec)
         started = time.monotonic()
+        speech_started_at: float | None = None
         last_activity = started
         heard_speech = False
         voiced_chunks = 0
@@ -343,7 +373,9 @@ class VoicePipeline:
 
         while not self._stop_event.is_set():
             now = time.monotonic()
-            if now - started >= timeout_sec:
+            if not heard_speech and (now - started) >= timeout_sec:
+                break
+            if heard_speech and speech_started_at is not None and (now - speech_started_at) >= max_utt:
                 break
             if heard_speech and (now - last_activity) >= self.silence_end_sec:
                 break
@@ -354,7 +386,12 @@ class VoicePipeline:
             if chunk is None:
                 break
             buffers.append(chunk)
-            if compute_normalized_rms(chunk, noise_floor=0.004, gain=10.0) > speech_thresh:
+            if not heard_speech:
+                self._preroll.append(chunk)
+            is_voiced, _ = self._vad.is_speech(chunk, fallback_rms_thresh=speech_thresh)
+            if is_voiced:
+                if not heard_speech:
+                    speech_started_at = time.monotonic()
                 heard_speech = True
                 voiced_chunks += 1
                 last_activity = time.monotonic()
@@ -363,15 +400,20 @@ class VoicePipeline:
             if res is not None and res.text:
                 segments.append(res.text)
                 confs.append(res.confidence)
+                if not heard_speech:
+                    speech_started_at = time.monotonic()
                 heard_speech = True
                 last_activity = time.monotonic()
             else:
                 partial = self.vosk.get_command_partial()
                 if partial and partial != last_partial:
                     last_partial = partial
+                    if not heard_speech:
+                        speech_started_at = time.monotonic()
                     heard_speech = True
                     last_activity = time.monotonic()
 
+        capture_ms = (time.monotonic() - (speech_started_at or started)) * 1000.0
         final_res = self.vosk.finish_command_capture()
         if final_res.text:
             segments.append(final_res.text)
@@ -382,20 +424,27 @@ class VoicePipeline:
         vosk_conf = sum(confs) / len(confs) if confs else 0.0
         vosk_norm = normalize_pt(vosk_text)
 
-        if not heard_speech or (voiced_chunks < 5 and not vosk_text):
+        if not heard_speech or (voiced_chunks < 3 and not vosk_text):
+            self._last_timings = {"capture_ms": capture_ms, "stt_ms": 0.0}
             return "", 0.0, audio
 
         # Fast-path (<50ms): if Vosk already nailed a core local command, skip Whisper
         if vosk_text and vosk_conf >= 0.80 and any(p in vosk_norm for p in FAST_VOSK_PHRASES):
+            self._last_timings = {"capture_ms": capture_ms, "stt_ms": 0.0}
             return vosk_text, vosk_conf, audio
 
         # Prefer high-accuracy offline faster-whisper when loaded (understands WhatsApp, Gmail, normal voice)
+        stt_started = time.monotonic()
         if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000:
             self.on_state(OrbState.THINKING)
             w_res = self.whisper.transcribe(audio)
+            stt_ms = (time.monotonic() - stt_started) * 1000.0
+            self._last_timings = {"capture_ms": capture_ms, "stt_ms": stt_ms}
             if w_res.text and w_res.confidence >= 0.35:
                 return w_res.text, max(0.65, w_res.confidence), audio
 
+        stt_ms = (time.monotonic() - stt_started) * 1000.0
+        self._last_timings = {"capture_ms": capture_ms, "stt_ms": stt_ms}
         return vosk_text, vosk_conf, audio
 
     def _maybe_save_raw_audio(self, audio: np.ndarray) -> None:
@@ -419,6 +468,7 @@ class VoicePipeline:
         self._barge_in_hits = 0
         self._barge_in_triggered.clear()
         self._speaking_out_level = 0.0
+        tts_started = time.monotonic()
         self._is_speaking.set()
         interrupted = False
         try:
@@ -434,14 +484,16 @@ class VoicePipeline:
         except Exception as exc:
             logger.exception("[TTS_ERROR] %s", exc)
         finally:
+            self._last_timings["tts_ms"] = (time.monotonic() - tts_started) * 1000.0
             self._speaking_out_level = 0.0
             if interrupted:
+                self._mute_mic_until = 0.0
                 self._is_speaking.clear()
                 self._barge_in_triggered.clear()
                 self.on_speaking_level(0.0)
                 self.on_state(OrbState.LISTENING)
             else:
-                time.sleep(0.15)
+                self._mute_mic_until = time.monotonic() + self.tts_mute_cooldown_sec
                 self._drain_queue()
                 self._preroll.clear()
                 self.vosk.reset_wake()
@@ -477,6 +529,35 @@ class VoicePipeline:
             self.on_emergency_pause()
             return False
 
+        if any(p == norm_text or p in norm_text.split() for p in SLEEP_PHRASES) or norm_text in SLEEP_PHRASES:
+            logger.info("[CONVERSATION_WINDOW] Usuário pediu para dormir; voltando ao modo de espera.")
+            self._dictation_active.clear()
+            self._dictation_paused.clear()
+            self._continuous_mode.clear()
+            return self._speak("Tudo bem, estou em modo de espera.", final_state=OrbState.SLEEPING)
+
+        if norm_text in ("modo ditado", "comecar ditado", "iniciar ditado"):
+            self._dictation_active.set()
+            self._dictation_paused.clear()
+            self._continuous_mode.set()
+            return self._speak("Modo ditado ativado. Pode falar; diga pausar ditado ou terminar ditado.", final_state=OrbState.LISTENING)
+        if self._dictation_active.is_set():
+            if norm_text in ("pausar ditado", "pausa ditado"):
+                self._dictation_paused.set()
+                return self._speak("Ditado pausado.", final_state=OrbState.LISTENING)
+            if norm_text in ("retomar ditado", "continuar ditado"):
+                self._dictation_paused.clear()
+                return self._speak("Ditado retomado.", final_state=OrbState.LISTENING)
+            if norm_text in ("terminar ditado", "parar ditado", "encerrar ditado"):
+                self._dictation_active.clear()
+                self._dictation_paused.clear()
+                return self._speak("Modo ditado encerrado.", final_state=OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING)
+            if not self._dictation_paused.is_set() and len(text.strip()) >= 2:
+                self._last_user_activity_at = time.monotonic()
+                get_os_adapter().type_text(text.strip() + " ")
+                self.on_state(OrbState.LISTENING)
+                return False
+
         if len(text.strip()) < 3 or confidence < 0.42:
             logger.info("[IGNORED_NOISE] Comando muito curto ou baixa confiança (conf=%.2f)", confidence)
             self.on_state(OrbState.SLEEPING)
@@ -506,6 +587,7 @@ class VoicePipeline:
         self._last_speaker_enrolled = vr.enrolled
         self._last_speaker_score = vr.score
 
+        brain_started = time.monotonic()
         resp = self.brain.request(
             {
                 "type": "command",
@@ -517,8 +599,22 @@ class VoicePipeline:
                 "timestamp": datetime.now().isoformat(),
             }
         )
+        brain_ms = (time.monotonic() - brain_started) * 1000.0
+        self._last_timings["brain_ms"] = brain_ms
         logger.info("[BRAIN] resp=%s", resp)
-        return self._process_brain_response(resp)
+        interrupted = self._process_brain_response(resp)
+        cap_ms = self._last_timings.get("capture_ms", 0.0)
+        stt_ms = self._last_timings.get("stt_ms", 0.0)
+        tts_ms = self._last_timings.get("tts_ms", 0.0)
+        logger.info(
+            "[TIMING] capture=%.0fms stt=%.0fms brain=%.0fms tts=%.0fms total=%.0fms",
+            cap_ms,
+            stt_ms,
+            brain_ms,
+            tts_ms,
+            cap_ms + stt_ms + brain_ms + tts_ms,
+        )
+        return interrupted
 
     def _process_brain_response(self, resp: dict[str, Any]) -> bool:
         status = resp.get("status", "error")
@@ -667,6 +763,17 @@ class VoicePipeline:
                             interrupted = self._capture_barge_in_followup()
 
                 if self._continuous_mode.is_set():
+                    if self.conversation_window_sec > 0 and (now - self._last_user_activity_at) >= self.conversation_window_sec:
+                        logger.info(
+                            "[CONVERSATION_WINDOW] Janela de %.0fs expirada; voltando ao modo de espera.",
+                            self.conversation_window_sec,
+                        )
+                        self._continuous_mode.clear()
+                        self.on_state(OrbState.SLEEPING)
+                        self._preroll.clear()
+                        self._drain_queue()
+                        self.vosk.reset_wake()
+                        continue
                     if self._can_use_gemini_live():
                         started_at = time.monotonic()
                         live_ok = self.gemini_live.run_session_sync(

@@ -1046,3 +1046,167 @@ test("Etapa 6: pendingRequests TTL, email CRLF sanitization, PWA prompt, and Tel
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Etapa 2: LLM intent router avoids garbage params and tracks sessionState", async () => {
+  const dir = makeTempDir("etapa2");
+  const db = new EncryptedDatabase(path.join(dir, "etapa2.db"), "super-secret-key-32-chars-minimum");
+  const security = new SecurityGuard({ db });
+  const egressLogger = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const pluginRegistry = await loadPlugins(path.join(ROOT_DIR, "brain", "plugins"));
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-key-etapa2";
+  resetGeminiModelCache();
+  const seenPrompts = [];
+
+  try {
+    const fakeFetch = async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const sys = body.systemInstruction?.parts?.[0]?.text || "";
+      seenPrompts.push(sys);
+      const userMsg = body.contents.at(-1)?.parts?.[0]?.text || "";
+      const payload = /Poderia tocar alguma/i.test(userMsg)
+        ? { pluginName: "open_browser", args: { site: "youtube music" }, reply: "" }
+        : { pluginName: "media_control", args: { action: "play_pause" }, reply: "" };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+        }),
+      };
+    };
+
+    const router = new CommandRouter({
+      config: { integrations: { gemini: { enabled: true, model: "gemini-flash-latest" } } },
+      rootDir: dir,
+      db,
+      security,
+      pluginRegistry,
+      egressLogger,
+      fetchFn: fakeFetch,
+      dryRun: true,
+    });
+
+    // 1. "Poderia tocar alguma música." goes to Gemini (not stolen by "tocar " substring)
+    const r1 = await router.handleMessage({
+      id: "e2-1",
+      type: "command",
+      text: "Poderia tocar alguma música.",
+      speakerVerified: true,
+    });
+    assert.equal(r1.status, "ok");
+    assert.doesNotMatch(r1.reply, /Poderia/i);
+    assert.match(r1.reply, /music\.youtube\.com/i);
+    assert.equal(router.sessionState.currentMedia, "youtube music");
+
+    // 2. "Coloque para tocar." sees currentMedia in sessionState and triggers media_control
+    const r2 = await router.handleMessage({
+      id: "e2-2",
+      type: "command",
+      text: "Coloque para tocar.",
+      speakerVerified: true,
+    });
+    assert.equal(r2.status, "ok");
+    assert.match(r2.reply, /Mídia: play_pause/);
+    assert.match(seenPrompts[1], /Mídia atual: youtube music/);
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Etapa 3/4: WhatsApp, GitHub repo confirmation, Claude, and project_create", async () => {
+  const dir = makeTempDir("etapa3");
+  const db = new EncryptedDatabase(path.join(dir, "etapa3.db"), "super-secret-key-32-chars-minimum");
+  const security = new SecurityGuard({ db });
+  const egressLogger = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const pluginRegistry = await loadPlugins(path.join(ROOT_DIR, "brain", "plugins"));
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-key-etapa3";
+  resetGeminiModelCache();
+
+  try {
+    const fakeFetch = async (_url, opts) => {
+      const userMsg = JSON.parse(opts.body).contents.at(-1)?.parts?.[0]?.text || "";
+      let payload;
+      if (/Manda mensagem/i.test(userMsg)) {
+        payload = {
+          pluginName: "whatsapp_message",
+          args: { recipient: "João", text: "Chego em 10 minutos" },
+          reply: "",
+        };
+      } else if (/repositório/i.test(userMsg)) {
+        payload = {
+          pluginName: "github_repo",
+          args: { name: "meu-projeto-teste", visibility: "private", projectDir: dir },
+          reply: "",
+        };
+      } else {
+        payload = { pluginName: "claude_assistant", args: { action: "new_chat" }, reply: "" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+        }),
+      };
+    };
+
+    const router = new CommandRouter({
+      config: { integrations: { gemini: { enabled: true, model: "gemini-flash-latest" } } },
+      rootDir: dir,
+      db,
+      security,
+      pluginRegistry,
+      egressLogger,
+      fetchFn: fakeFetch,
+      dryRun: true,
+    });
+
+    // 1. WhatsApp asks confirmation repeating recipient + text
+    const waAsk = await router.handleMessage({
+      id: "e3-wa",
+      type: "command",
+      text: "Manda mensagem para João: Chego em 10 minutos",
+      speakerVerified: true,
+    });
+    assert.equal(waAsk.status, "needs_confirmation");
+    assert.match(waAsk.reply, /João/);
+    assert.match(waAsk.reply, /Chego em 10 minutos/);
+
+    // 2. GitHub repo creation asks confirmation repeating repo name + visibility
+    const ghAsk = await router.handleMessage({
+      id: "e3-gh",
+      type: "command",
+      text: "Cria um repositório no GitHub chamado meu-projeto-teste",
+      speakerVerified: true,
+    });
+    assert.equal(ghAsk.status, "needs_confirmation");
+    assert.match(ghAsk.reply, /meu-projeto-teste/);
+    assert.match(ghAsk.reply, /privado/);
+
+    // 3. Claude assistant works
+    const claudeRes = await router.handleMessage({
+      id: "e3-cl",
+      type: "command",
+      text: "Abre o Claude e inicia um novo chat",
+      speakerVerified: true,
+    });
+    assert.equal(claudeRes.status, "ok");
+    assert.match(claudeRes.reply, /claude\.ai\/new/);
+
+    // 4. project_create creates directory safely
+    const projPlugin = pluginRegistry.get("project_create");
+    const projRes = await projPlugin.execute({ name: "app-teste", baseDir: dir }, { dryRun: false, config: {} });
+    assert.equal(projRes.status, "ok");
+    assert.equal(fs.existsSync(path.join(dir, "app-teste", "README.md")), true);
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

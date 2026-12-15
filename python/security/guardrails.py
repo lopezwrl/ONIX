@@ -534,10 +534,24 @@ class AuditLogger:
         self,
         log_path: str | Path | None = None,
         extra_secrets: Iterable[str] | None = None,
+        max_bytes: int = 512 * 1024,
     ) -> None:
         self.log_path = Path(log_path) if log_path is not None else _DEFAULT_AUDIT_LOG_PATH
         self._lock = threading.Lock()
         self._extra_secrets = tuple(extra_secrets or ())
+        self._max_bytes = max(0, int(max_bytes))
+
+    def _trim_if_needed(self) -> None:
+        if self._max_bytes <= 0 or not self.log_path.exists():
+            return
+        try:
+            if self.log_path.stat().st_size <= self._max_bytes:
+                return
+            lines = [ln for ln in self.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            keep = lines[len(lines) // 2 :]
+            self.log_path.write_text(("\n".join(keep) + "\n") if keep else "", encoding="utf-8")
+        except OSError:
+            pass
 
     def log(
         self,
@@ -575,6 +589,7 @@ class AuditLogger:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as fh:
                 fh.write(line)
+            self._trim_if_needed()
         return entry
 
     def read_entries(self) -> list[dict[str, Any]]:

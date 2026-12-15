@@ -2,12 +2,23 @@ import { fetchUnreadSummary } from "../src/integrations/email_oauth.js";
 
 export default {
   name: "email_read",
-  description: "Lê contagem, assuntos ou busca e-mails (ex.: código do GitHub) via OAuth 2.0 oficial.",
+  description: "Lê contagem, assuntos, notícias importantes, filtra spam/anúncios e aprende interesses via OAuth 2.0.",
   phrases: [
     "quantos emails novos tenho",
     "quantos e-mails novos tenho",
+    "quais emails eu recebi",
+    "quais e-mails eu recebi",
+    "quais foram os emails que eu recebi",
     "leia o assunto dos ultimos emails",
     "leia o assunto dos ultimos e-mails",
+    "emails importantes",
+    "noticias que importam",
+    "noticias importantes",
+    "resumir meus emails",
+    "quais spams chegaram",
+    "quais anuncios chegaram",
+    "reserva de hotel",
+    "minha reserva",
     "email do github",
     "codigo do github no email",
     "desconectar email",
@@ -18,8 +29,13 @@ export default {
     type: "object",
     additionalProperties: false,
     properties: {
-      mode: { type: "string", enum: ["count", "subjects", "search", "disconnect"] },
+      mode: {
+        type: "string",
+        enum: ["count", "subjects", "search", "news", "spam_ads", "set_interest", "add_vip", "block_sender", "disconnect"],
+      },
       query: { type: "string", maxLength: 100 },
+      topic: { type: "string", maxLength: 100 },
+      sender: { type: "string", maxLength: 100 },
     },
   },
   async execute(args, ctx) {
@@ -29,32 +45,95 @@ export default {
       return { status: "ok", reply: "Integração de e-mail desligada." };
     }
 
+    if (args?.mode === "set_interest") {
+      const topic = String(args?.topic || args?.query || "").trim();
+      if (!topic) return { status: "error", reply: "Diga qual tema ou assunto de notícia te interessa." };
+      ctx.db?.addEmailPreference?.("interest", topic);
+      return { status: "ok", reply: `Entendido! Passei a priorizar notícias e e-mails sobre ${topic}.` };
+    }
+
+    if (args?.mode === "add_vip") {
+      const sender = String(args?.sender || args?.query || "").trim();
+      if (!sender) return { status: "error", reply: "Diga o nome ou e-mail do remetente importante." };
+      ctx.db?.addEmailPreference?.("vip", sender);
+      return { status: "ok", reply: `Remetente ${sender} adicionado à sua lista prioritária.` };
+    }
+
+    if (args?.mode === "block_sender") {
+      const sender = String(args?.sender || args?.query || "").trim();
+      if (!sender) return { status: "error", reply: "Diga o nome ou e-mail do remetente para bloquear." };
+      ctx.db?.addEmailPreference?.("blocked", sender);
+      return { status: "ok", reply: `Remetente ${sender} marcado para ser ignorado como spam ou anúncio.` };
+    }
+
     if (!ctx.isIntegrationEnabled("email")) {
       return { status: "disabled", reply: "A integração de e-mail está desligada no menu." };
     }
 
-    const searchQuery = args?.query || (norm.includes("github") ? "github" : "");
+    const preferences = typeof ctx.db?.getEmailPreferences === "function" ? ctx.db.getEmailPreferences() : {};
+
+    let searchQuery = String(args?.query || (norm.includes("github") ? "github" : "")).trim();
+    if (!searchQuery && (norm.includes("hotel") || norm.includes("reserva") || norm.includes("hospedagem"))) {
+      searchQuery = "hotel OR reserva OR hospedagem";
+    } else if (searchQuery && !/\bOR\b/i.test(searchQuery) && /\b(hotel|reserva|hospedagem)\b/i.test(searchQuery)) {
+      searchQuery = "hotel OR reserva OR hospedagem";
+    }
     const res = await fetchUnreadSummary({
       provider: ctx.config?.integrations?.email?.provider || "gmail",
+      maxSubjects: 5,
       searchQuery,
+      filterPromotions: args?.mode !== "spam_ads",
+      preferences,
       egressLogger: ctx.egressLogger,
       fetchFn: ctx.fetchFn,
     });
     if (res.status !== "ok") return res;
 
-    if (searchQuery || args?.mode === "search") {
-      if (!res.subjects.length) {
-        return { status: "ok", reply: `Não encontrei e-mails recentes sobre ${searchQuery}.` };
+    if (args?.mode === "spam_ads" || norm.includes("spam") || norm.includes("anuncio")) {
+      const spamCount = res.filteredSpam?.length || 0;
+      const adsCount = res.filteredAds?.length || 0;
+      if (!spamCount && !adsCount) {
+        return { status: "ok", reply: "Não identifiquei spams nem anúncios entre seus e-mails recentes." };
       }
-      const firstSnippet = res.previews?.[0] ? ` Trecho: ${res.previews[0].slice(0, 120)}` : "";
-      return { status: "ok", reply: `Encontrei: ${res.subjects[0]}.${firstSnippet}` };
+      const examples = [...(res.filteredSpam || []), ...(res.filteredAds || [])]
+        .slice(0, 3)
+        .map((it) => `${it.sender || "remetente"} (${it.reason})`);
+      return {
+        status: "ok",
+        reply: `Identifiquei ${spamCount} spam(s) e ${adsCount} anúncio(s) filtrados automaticamente, como: ${examples.join("; ")}.`,
+      };
     }
 
-    if (args?.mode === "subjects" || norm.includes("assunto")) {
+    if (searchQuery || args?.mode === "search") {
       if (!res.subjects.length) {
-        return { status: "ok", reply: "Você não tem e-mails não lidos." };
+        return { status: "ok", reply: `Não encontrei e-mails sobre ${searchQuery.replace(/\s+OR\s+/gi, " ou ")}.` };
       }
-      return { status: "ok", reply: `Assuntos recentes: ${res.subjects.join("; ")}.` };
+      const sender = res.senders?.[0] ? `de ${res.senders[0]}: ` : "";
+      const firstSnippet = res.previews?.[0] ? ` ${res.previews[0].slice(0, 220)}` : "";
+      return { status: "ok", reply: `Encontrei ${sender}${res.subjects[0]}.${firstSnippet}` };
+    }
+
+    if (
+      args?.mode === "subjects" ||
+      args?.mode === "news" ||
+      norm.includes("assunto") ||
+      norm.includes("quais") ||
+      norm.includes("recebi") ||
+      norm.includes("resum") ||
+      norm.includes("important") ||
+      norm.includes("noticia")
+    ) {
+      const filteredTotal = (res.stats?.adsCount || 0) + (res.stats?.spamCount || 0);
+      if (!res.subjects.length) {
+        const extra = filteredTotal > 0 ? ` Filtrei ${filteredTotal} anúncio(s)/spam(s).` : "";
+        return { status: "ok", reply: `Você não tem e-mails importantes ou notícias relevantes não lidas.${extra}` };
+      }
+      const formatted = res.subjects.slice(0, 5).map((subj, idx) => {
+        const sender = res.senders?.[idx];
+        return sender ? `de ${sender}: ${subj}` : subj;
+      });
+      const filterNote = filteredTotal > 0 ? ` (filtrei ${filteredTotal} anúncio(s)/spam(s))` : "";
+      return { status: "ok", reply: `Os ${formatted.length} principais e-mails e notícias importantes${filterNote}: ${formatted.join("; ")}.` };
     }
     return { status: "ok", reply: `Você tem ${res.unreadCount} e-mails novos.` };
   },

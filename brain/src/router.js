@@ -1,12 +1,17 @@
 import crypto from "node:crypto";
 import os from "node:os";
-import { fixPhoneticStt, matchPluginByPhrase } from "./plugins_loader.js";
+import { buildDynamicGreeting } from "./briefing.js";
+import { fixPhoneticStt, matchPluginByPhrase, stripWakePrefix } from "./plugins_loader.js";
 import { interpretWithGemini } from "./integrations/gemini.js";
 import { interpretWithLocalLLM } from "./integrations/local_llm.js";
 import { generateChallengePhrase, normalizeText } from "./security.js";
+import { analyzeUserMood, getDailyPersonaProfile } from "./emotion_persona.js";
+import { predictUpcomingRoutines } from "./routine_predictor.js";
+import { runMultiActionWorkflow } from "./workflow_runner.js";
 import { getSessionSuggestion, recordWorkspaceItem } from "../plugins/workspace_memory.js";
 
 export const PENDING_REQUEST_TTL_MS = 5 * 60 * 1000;
+const SESSION_TRUSTABLE_MEDIUM_PLUGINS = new Set(["email_read", "calendar"]);
 
 /**
  * Routes transcripts through speaker verification, local plugins, Gemini/local LLM,
@@ -42,6 +47,7 @@ export class CommandRouter {
     this.systemProfile = systemProfile;
     this.pendingRequestTtlMs = pendingRequestTtlMs;
     this.pendingRequests = new Map();
+    this.sessionTrustedPlugins = new Set();
     this.activeTimers = [];
     this.conversationHistory = [];
     this.sessionState = {
@@ -53,7 +59,9 @@ export class CommandRouter {
     };
     this.notifications = [];
     this.conversationHistory = [];
+    this.recentGreetings = [];
     this._lastHealthAlertAt = 0;
+    this._lastRoutineAlertAt = 0;
     this._askedRestoreSession = false;
     this._pendingSessionRestore = false;
 
@@ -101,16 +109,44 @@ export class CommandRouter {
       return { id, status: "ok", info: this.mobilePwaInfo };
     }
 
+    if (type === "wake_greeting") {
+      const reply = await buildDynamicGreeting({
+        config: this.config,
+        isIntegrationEnabled: (name) => this.isIntegrationEnabled(name),
+        egressLogger: this.egressLogger,
+        fetchFn: this.fetchFn,
+        isFirstWake: msg.isFirstWake !== false,
+        recentGreetings: this.recentGreetings,
+        includeOnline: !this.dryRun,
+      });
+      if (reply) {
+        this.recentGreetings.push(reply);
+        if (this.recentGreetings.length > 5) {
+          this.recentGreetings = this.recentGreetings.slice(-5);
+        }
+      }
+      return { id, status: "ok", isGreeting: true, reply };
+    }
+
     if (type === "poll_notifications") {
-      this._checkProactiveHealth();
-      if (!this.dryRun && !this._askedRestoreSession) {
-        this._askedRestoreSession = true;
-        const suggestion = getSessionSuggestion(this.rootDir);
-        if (suggestion) {
-          this._pendingSessionRestore = true;
-          this.notifications.push(
-            `Loreny, vi que antes você estava mexendo em ${suggestion}. Quer que eu abra tudo de novo?`
-          );
+      if (this.config?.integrations?.proactive_startup_alerts === true) {
+        this._checkProactiveHealth();
+        if (!this.dryRun && !this._askedRestoreSession) {
+          this._askedRestoreSession = true;
+          const suggestion = getSessionSuggestion(this.rootDir);
+          if (suggestion) {
+            this._pendingSessionRestore = true;
+            this.notifications.push(
+              `Loreny, vi que antes você estava mexendo em ${suggestion}. Quer que eu abra tudo de novo?`
+            );
+          }
+        }
+        if (!this.dryRun && Date.now() - this._lastRoutineAlertAt >= 3600000) {
+          this._lastRoutineAlertAt = Date.now();
+          const predicted = predictUpcomingRoutines(this.db, new Date(), { maxResults: 1 });
+          if (predicted.length > 0) {
+            this.notifications.push(`Loreny, ${predicted[0].prompt}`);
+          }
         }
       }
       const alerts = this.notifications.splice(0, this.notifications.length);
@@ -217,7 +253,7 @@ export class CommandRouter {
     }
     const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
     const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
-    const normClean = normalizeText(cleanText);
+    const normClean = stripWakePrefix(fixPhoneticStt(cleanText));
     const isExactOrShortOffline = Boolean(
       match &&
       (normClean === normalizeText(match.matchedPhrase) ||
@@ -236,6 +272,13 @@ export class CommandRouter {
 
     // 2. Free-form online Gemini API (if enabled AND key configured)
     if (canUseGemini) {
+      const recentEvents = typeof this.db?.listScheduledEvents === "function" ? this.db.listScheduledEvents("", 6) : [];
+      const companionMemories = typeof this.db?.listCompanionMemories === "function" ? this.db.listCompanionMemories(4) : [];
+      const userMood = analyzeUserMood(cleanText, msg?.voiceProsody || null);
+      const dailyPersona = getDailyPersonaProfile();
+      if (userMood.mood !== "neutral" && typeof this.db?.addCompanionMemory === "function") {
+        this.db.addCompanionMemory(userMood.mood, cleanText);
+      }
       const gem = await interpretWithGemini({
         transcript: cleanText,
         config: { ...this.config, integrations: { ...this.config.integrations, gemini: { ...this.config?.integrations?.gemini, enabled: true } } },
@@ -245,39 +288,50 @@ export class CommandRouter {
         fetchFn: this.fetchFn,
         systemProfile: this.systemProfile,
         history: this.conversationHistory,
-        sessionState: this.sessionState,
+        sessionState: { ...this.sessionState, recentEvents, companionMemories, userMood, dailyPersona },
       });
       if (gem.status === "ok") {
         if (gem.isMulti && Array.isArray(gem.actions) && gem.actions.length > 1) {
-          const replies = [];
-          for (const step of gem.actions) {
-            if (step.plugin.risk !== "low") {
-              return this._dispatchPlugin({
+          const wf = await runMultiActionWorkflow(gem.actions, {
+            executeLowRiskStep: (step) =>
+              this._executePlugin({
                 id,
                 commandId,
                 plugin: step.plugin,
                 args: step.action.args,
                 matchedPhrase: "",
                 rawTranscript: cleanText,
-              });
-            }
-            const stepRes = await this._executePlugin({
-              id,
-              commandId,
-              plugin: step.plugin,
-              args: step.action.args,
-              matchedPhrase: "",
-              rawTranscript: cleanText,
-            });
-            if (stepRes.reply) replies.push(stepRes.reply);
+              }),
+            dispatchRiskyStep: (step) =>
+              this._dispatchPlugin({
+                id,
+                commandId,
+                plugin: step.plugin,
+                args: step.action.args,
+                matchedPhrase: "",
+                rawTranscript: cleanText,
+              }),
+          });
+          if (wf.haltedForConfirmation) {
+            return wf.riskyResponse;
           }
-          return { id, status: "ok", reply: gem.reply || replies.join(" ") };
+          return { id, status: "ok", reply: gem.reply || wf.replies.join(" ") };
+        }
+        const finalArgs = { ...(gem.action.args || {}) };
+        if (gem.plugin?.name === "answer") {
+          const wantsSlow = /\b(devagar|pausadamente|pausado|bem\s+lento|com\s+calma)\b/i.test(cleanText);
+          if ((wantsSlow || userMood.suggestedPacing === "slow") && !finalArgs.pacing) {
+            finalArgs.pacing = "slow";
+          }
+          if (finalArgs.pacing === "slow" && typeof finalArgs.text === "string" && !finalArgs.text.includes("...")) {
+            finalArgs.text = finalArgs.text.replace(/(\d+)\s*[,;]\s*(?=\d+)/g, "$1... ");
+          }
         }
         return this._dispatchPlugin({
           id,
           commandId,
           plugin: gem.plugin,
-          args: gem.action.args,
+          args: finalArgs,
           matchedPhrase: "",
           rawTranscript: cleanText,
           suggestedReply: gem.action.reply,
@@ -344,7 +398,11 @@ export class CommandRouter {
   }
 
   async _dispatchPlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript, suggestedReply = "" }) {
-    if (plugin.risk === "low") {
+    const trustedMedium =
+      plugin.risk === "medium" &&
+      SESSION_TRUSTABLE_MEDIUM_PLUGINS.has(plugin.name) &&
+      this.sessionTrustedPlugins.has(plugin.name);
+    if (plugin.risk === "low" || trustedMedium) {
       return this._executePlugin({
         id,
         commandId,
@@ -424,6 +482,9 @@ export class CommandRouter {
 
     if (pending.plugin.risk === "medium") {
       this.pendingRequests.delete(requestId);
+      if (SESSION_TRUSTABLE_MEDIUM_PLUGINS.has(pending.plugin.name)) {
+        this.sessionTrustedPlugins.add(pending.plugin.name);
+      }
       return this._executePlugin({ id, ...pending });
     }
 
@@ -525,6 +586,7 @@ export class CommandRouter {
       transcript: normalizeText(rawTranscript),
       rawTranscript,
       matchedPhrase,
+      recentGreetings: this.recentGreetings,
       isIntegrationEnabled: (name) => this.isIntegrationEnabled(name),
       setIntegrationEnabled: (name, enabled) => this.setIntegrationEnabled(name, enabled),
     };
@@ -557,10 +619,23 @@ export class CommandRouter {
       }
       const rawReply = String(res?.reply || "").trim();
       const cleanSuggested = String(suggestedReply || "").trim();
-      const finalReply =
-        plugin.name === "answer"
-          ? cleanSuggested || rawReply
-          : rawReply || cleanSuggested;
+      const isPlaceholderIntro = /^(aqui est[aá]|claro[,!.\s]|certo[,!.\s]|com certeza[,!.\s]|vou explicar|posso explicar)/i.test(
+        cleanSuggested
+      );
+      let finalReply;
+      if (plugin.name === "answer") {
+        if (rawReply && cleanSuggested) {
+          finalReply =
+            (isPlaceholderIntro && rawReply.length >= 25) ||
+            rawReply.length > cleanSuggested.length + 12
+              ? rawReply
+              : cleanSuggested;
+        } else {
+          finalReply = cleanSuggested || rawReply;
+        }
+      } else {
+        finalReply = rawReply || cleanSuggested;
+      }
 
       this.db.logExecutedAction({
         commandId,

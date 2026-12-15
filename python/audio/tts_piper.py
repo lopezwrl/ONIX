@@ -83,32 +83,39 @@ class PiperTTS:
         return SynthesisConfig(
             speaker_id=self.speaker_id,
             length_scale=self.length_scale,
+            sentence_silence=0.45 if self.length_scale >= 1.25 else 0.15,
         )
 
     def synthesize_pcm(self, text: str) -> tuple[np.ndarray, int]:
-        """Synthesize text into (float32 mono samples, sample_rate)."""
+        """Synthesize text into (float32 mono samples, sample_rate), honoring '...' pauses."""
         if self._voice is None:
             raise RuntimeError("Modelo Piper TTS não carregado.")
 
         chunks: list[np.ndarray] = []
         sample_rate = 22050
         syn_cfg = self._build_synthesis_config()
-        stream_iter = (
-            self._voice.synthesize(text, syn_config=syn_cfg)
-            if syn_cfg is not None
-            else self._voice.synthesize(text)
-        )
-        for audio_chunk in stream_iter:
-            if hasattr(audio_chunk, "sample_rate"):
-                sample_rate = int(audio_chunk.sample_rate)
-            if hasattr(audio_chunk, "audio_float_array"):
-                chunks.append(np.asarray(audio_chunk.audio_float_array, dtype=np.float32))
-            elif hasattr(audio_chunk, "audio_int16_array"):
-                arr = np.asarray(audio_chunk.audio_int16_array, dtype=np.float32) / 32768.0
-                chunks.append(arr)
-            elif isinstance(audio_chunk, (bytes, bytearray)):
-                arr = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
-                chunks.append(arr)
+        segments = [seg.strip() for seg in str(text or "").split("...") if seg.strip()] or [str(text or "")]
+        pause_sec = 0.55 if self.length_scale >= 1.25 else 0.32
+
+        for idx, seg_text in enumerate(segments):
+            stream_iter = (
+                self._voice.synthesize(seg_text, syn_config=syn_cfg)
+                if syn_cfg is not None
+                else self._voice.synthesize(seg_text)
+            )
+            for audio_chunk in stream_iter:
+                if hasattr(audio_chunk, "sample_rate"):
+                    sample_rate = int(audio_chunk.sample_rate)
+                if hasattr(audio_chunk, "audio_float_array"):
+                    chunks.append(np.asarray(audio_chunk.audio_float_array, dtype=np.float32))
+                elif hasattr(audio_chunk, "audio_int16_array"):
+                    arr = np.asarray(audio_chunk.audio_int16_array, dtype=np.float32) / 32768.0
+                    chunks.append(arr)
+                elif isinstance(audio_chunk, (bytes, bytearray)):
+                    arr = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                    chunks.append(arr)
+            if idx < len(segments) - 1 and chunks:
+                chunks.append(np.zeros(int(sample_rate * pause_sec), dtype=np.float32))
 
         if not chunks:
             return np.zeros(0, dtype=np.float32), sample_rate

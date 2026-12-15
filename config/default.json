@@ -3,6 +3,9 @@
     "assistant_name": "Ônix",
     "owner_name": "Loreny",
     "created_date": "2026-12-06",
+    "city": "auto",
+    "state": "Piauí",
+    "fallback_city": "Teresina",
     "github_user": "lopezwrl",
     "github_repo": "https://github.com/lopezwrl/ONIX"
   },
@@ -30,16 +33,19 @@
     "emergency_phrase": "silêncio total",
     "emergency_phrases": ["silêncio total", "para tudo", "pare tudo", "cancelar tudo"],
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
+    "gemini_stt_enabled": true,
+    "gemini_model": "auto",
     "whisper_enabled": true,
+    "whisper_preload": false,
     "whisper_model": "base",
     "whisper_dir": "models/whisper",
     "stay_attentive_after_wake": true,
     "listen_timeout_sec": 20.0,
-    "silence_end_sec": 0.8,
-    "max_utterance_sec": 30.0,
-    "preroll_ms": 300,
-    "conversation_window_sec": 30.0,
-    "tts_mute_cooldown_sec": 0.30,
+    "silence_end_sec": 1.35,
+    "max_utterance_sec": 35.0,
+    "preroll_ms": 600,
+    "conversation_window_sec": 90.0,
+    "tts_mute_cooldown_sec": 0.25,
     "vad_threshold": 0.45,
     "openwakeword_model_path": ""
   },
@@ -63,7 +69,8 @@
   "privacy": {
     "record_raw_audio": false,
     "raw_audio_dir": "data/recordings",
-    "history_retention_days": 30
+    "history_retention_days": 7,
+    "history_max_rows": 500
   },
   "security": {
     "max_auth_failures": 5,
@@ -119,9 +126,9 @@
       "max_recent_screenshots": 3
     },
     "email": {
-      "enabled": false,
+      "enabled": true,
       "provider": "gmail",
-      "allow_send": false
+      "allow_send": true
     },
     "tiktok": {
       "enabled": false
@@ -130,7 +137,7 @@
       "enabled": false
     },
     "calendar": {
-      "enabled": false
+      "enabled": true
     },
     "mobile_pwa": {
       "enabled": true,

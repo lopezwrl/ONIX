@@ -104,57 +104,58 @@ export async function detectSystemProfile() {
     if (found) installedBrowsers[name] = found;
   }
 
-  let defaultBrowser = null;
-  if (process.platform === "win32") {
-    try {
-      const { stdout } = await execFileAsync(
-        "reg.exe",
+  const regPromise =
+    process.platform === "win32"
+      ? execFileAsync(
+          "reg.exe",
+          [
+            "query",
+            "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
+            "/v",
+            "ProgId",
+          ],
+          { shell: false, timeout: 2500 }
+        ).catch(() => ({ stdout: "" }))
+      : Promise.resolve({ stdout: "" });
+
+  const shortcuts = scanStartMenuShortcuts();
+  const localWhatsApp = path.join(os.homedir(), "AppData", "Local", "WhatsApp", "WhatsApp.exe");
+  const needAppxWhatsApp = !shortcuts.whatsapp && !fs.existsSync(localWhatsApp) && process.platform === "win32";
+
+  const whatsappPromise = needAppxWhatsApp
+    ? execFileAsync(
+        "powershell.exe",
         [
-          "query",
-          "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
-          "/v",
-          "ProgId",
+          "-NoProfile",
+          "-Command",
+          "(Get-AppxPackage *WhatsApp* | Select-Object -First 1).PackageFamilyName",
         ],
-        { shell: false, timeout: 3000 }
-      );
-      const low = stdout.toLowerCase();
-      if (low.includes("brave")) defaultBrowser = "brave";
-      else if (low.includes("chrome")) defaultBrowser = "chrome";
-      else if (low.includes("msedge")) defaultBrowser = "edge";
-      else if (low.includes("firefox")) defaultBrowser = "firefox";
-    } catch {}
-  }
+        { shell: false, timeout: 2500, windowsHide: true }
+      ).catch(() => ({ stdout: "" }))
+    : Promise.resolve({ stdout: "" });
+
+  const [regRes, storeApps, waRes] = await Promise.all([regPromise, scanStoreApps(), whatsappPromise]);
+
+  let defaultBrowser = null;
+  const low = String(regRes?.stdout || "").toLowerCase();
+  if (low.includes("brave")) defaultBrowser = "brave";
+  else if (low.includes("chrome")) defaultBrowser = "chrome";
+  else if (low.includes("msedge")) defaultBrowser = "edge";
+  else if (low.includes("firefox")) defaultBrowser = "firefox";
 
   if (!defaultBrowser && installedBrowsers.brave) {
     defaultBrowser = "brave";
   }
 
-  const shortcuts = scanStartMenuShortcuts();
-  const storeApps = await scanStoreApps();
-  // Merge: Start Menu + Desktop shortcuts + Windows Store / UWP apps
   const installedApps = { ...storeApps, ...shortcuts };
-
-  // Explicit fallback check for common Windows Desktop / Store apps
-  const localWhatsApp = path.join(os.homedir(), "AppData", "Local", "WhatsApp", "WhatsApp.exe");
   if (!installedApps.whatsapp) {
     if (fs.existsSync(localWhatsApp)) {
       installedApps.whatsapp = localWhatsApp;
-    } else if (process.platform === "win32") {
-      try {
-        const { stdout } = await execFileAsync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-Command",
-            "(Get-AppxPackage *WhatsApp* | Select-Object -First 1).PackageFamilyName",
-          ],
-          { shell: false, timeout: 3000, windowsHide: true }
-        );
-        const fam = stdout.trim();
-        if (fam) {
-          installedApps.whatsapp = `shell:AppsFolder\\${fam}!App`;
-        }
-      } catch {}
+    } else {
+      const fam = String(waRes?.stdout || "").trim();
+      if (fam) {
+        installedApps.whatsapp = `shell:AppsFolder\\${fam}!App`;
+      }
     }
   }
 

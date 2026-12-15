@@ -1,3 +1,5 @@
+import { resolveUserCity } from "../src/briefing.js";
+
 const WEATHER_CODES_PT = {
   0: "céu limpo",
   1: "poucas nuvens",
@@ -37,8 +39,17 @@ export default {
   async execute(args, ctx) {
     const norm = (ctx.transcript || "").toLowerCase();
     const cityMatch = norm.match(/\b(?:em|na|no|para)\s+([a-z\s]{2,40})$/i);
-    const city = String(args?.city || (cityMatch ? cityMatch[1] : "") || "São Paulo").trim();
     const fetchFn = ctx.fetchFn || fetch;
+    let city = String(args?.city || (cityMatch ? cityMatch[1] : "")).trim();
+    if (!city) {
+      const resolved = await resolveUserCity({
+        config: ctx.config,
+        egressLogger: ctx.egressLogger,
+        fetchFn,
+        allowNetwork: !ctx.dryRun,
+      });
+      city = resolved.city || "Teresina";
+    }
 
     try {
       const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=pt&format=json`;

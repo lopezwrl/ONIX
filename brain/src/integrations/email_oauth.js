@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { classifyEmails } from "../email_intelligence.js";
 
 /**
  * Official OAuth 2.0 helper and read-first Email API client (Gmail / Outlook).
@@ -46,11 +47,23 @@ export function buildOAuthPkceRequest({
   return { url: `${authEndpoint}?${params.toString()}`, verifier, state, scope };
 }
 
+const PROMO_NOISE_RE =
+  /\b(cupom|desconto|%\s*off|black\s*friday|compre\s*agora|oferta\s+imperd[ií]vel|promo[çc][aã]o|frete\s+gr[aá]tis|liquida[çc][aã]o|volte\s+e\s+veja)\b/i;
+
+function cleanSpokenEmailText(text) {
+  return String(text || "")
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export async function fetchUnreadSummary({
   provider = "gmail",
   accessToken = process.env.EMAIL_OAUTH_TOKEN,
-  maxSubjects = 3,
+  maxSubjects = 5,
   searchQuery = "",
+  filterPromotions = true,
+  preferences = {},
   egressLogger,
   fetchFn = fetch,
 }) {
@@ -84,49 +97,107 @@ export async function fetchUnreadSummary({
         status: "ok",
         unreadCount: items.length,
         subjects: items.map((m) => m.subject || "(sem assunto)"),
+        senders: items.map((m) => m.from?.emailAddress?.name || m.from?.emailAddress?.address || ""),
         previews: items.map((m) => m.bodyPreview || ""),
       };
     }
 
-    const q = searchQuery ? `q=${encodeURIComponent(searchQuery)}` : "q=is:unread";
-    const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?${q}&maxResults=${maxSubjects}`;
+    const buildGmailListUrl = (rawQuery, limit) =>
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(rawQuery)}&maxResults=${limit}`;
+
+    const primaryQuery = searchQuery
+      ? searchQuery
+      : filterPromotions
+        ? "is:unread (is:starred OR is:important OR category:primary) -category:promotions -category:social -in:spam -in:trash"
+        : "is:unread -in:spam -in:trash";
+
+    const fetchLimit = filterPromotions && !searchQuery ? Math.max(maxSubjects * 2, 8) : maxSubjects;
+    let listUrl = buildGmailListUrl(primaryQuery, fetchLimit);
     egressLogger.log({
       destination: listUrl,
       category: "email_oauth_read",
-      summary: searchQuery ? `Busca de e-mails (${searchQuery}) (Gmail)` : "Consulta de e-mails não lidos (Gmail)",
+      summary: searchQuery ? `Busca de e-mails (${searchQuery}) (Gmail)` : "Consulta de e-mails importantes/não lidos (Gmail)",
       authorizedByVoice: true,
     });
-    const listRes = await fetchFn(listUrl, {
+    let listRes = await fetchFn(listUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: AbortSignal.timeout(8000),
     });
     if (!listRes.ok) return { status: "error", reply: `Erro na API do Gmail (${listRes.status}).` };
-    const listData = await listRes.json();
-    const messages = Array.isArray(listData.messages) ? listData.messages : [];
-    const unreadCount = Number(listData.resultSizeEstimate ?? messages.length);
+    let listData = await listRes.json();
+    let messages = Array.isArray(listData.messages) ? listData.messages : [];
 
-    const subjects = [];
-    const previews = [];
-    for (const msg of messages.slice(0, maxSubjects)) {
-      const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msg.id)}?format=metadata&metadataHeaders=Subject`;
-      egressLogger.log({
-        destination: msgUrl,
-        category: "email_oauth_read",
-        summary: "Leitura de cabeçalho Subject (Gmail)",
-        authorizedByVoice: true,
-      });
-      const mRes = await fetchFn(msgUrl, {
+    // Fallback to general unread (excluding spam/promotions) if primary/starred/important has 0
+    if (!searchQuery && filterPromotions && messages.length === 0) {
+      listUrl = buildGmailListUrl("is:unread -category:promotions -in:spam -in:trash", fetchLimit);
+      listRes = await fetchFn(listUrl, {
         headers: { Authorization: `Bearer ${accessToken}` },
         signal: AbortSignal.timeout(8000),
       });
-      if (mRes.ok) {
-        const mJson = await mRes.json();
-        const subjHeader = (mJson?.payload?.headers || []).find((h) => h.name?.toLowerCase() === "subject");
-        subjects.push(subjHeader?.value || "(sem assunto)");
-        if (mJson?.snippet) previews.push(mJson.snippet);
+      if (listRes.ok) {
+        listData = await listRes.json();
+        messages = Array.isArray(listData.messages) ? listData.messages : [];
       }
     }
-    return { status: "ok", unreadCount, subjects, previews };
+
+    const unreadCount = Number(listData.resultSizeEstimate ?? messages.length);
+    const metaResults = await Promise.all(
+      messages.slice(0, fetchLimit).map(async (msg) => {
+        const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msg.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=List-Unsubscribe`;
+        egressLogger.log({
+          destination: msgUrl,
+          category: "email_oauth_read",
+          summary: "Leitura de cabeçalhos Subject/From (Gmail)",
+          authorizedByVoice: true,
+        });
+        const mRes = await fetchFn(msgUrl, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!mRes.ok) return null;
+        const mJson = await mRes.json();
+        const headers = mJson?.payload?.headers || [];
+        const subjHeader = headers.find((h) => h.name?.toLowerCase() === "subject");
+        const fromHeader = headers.find((h) => h.name?.toLowerCase() === "from");
+        const unsubHeader = headers.find((h) => h.name?.toLowerCase() === "list-unsubscribe");
+        const cleanSender = cleanSpokenEmailText(
+          String(fromHeader?.value || "").replace(/<[^>]+>/g, "").replace(/"/g, "")
+        );
+        const cleanSubject = cleanSpokenEmailText(subjHeader?.value || "(sem assunto)");
+        const cleanSnippet = cleanSpokenEmailText(mJson?.snippet || "");
+        const labels = Array.isArray(mJson?.labelIds) ? mJson.labelIds : [];
+        return {
+          sender: cleanSender,
+          subject: cleanSubject,
+          snippet: cleanSnippet,
+          labels,
+          listUnsubscribe: String(unsubHeader?.value || ""),
+          isStarred: labels.includes("STARRED"),
+          isImportant: labels.includes("IMPORTANT"),
+          isPromoLike: PROMO_NOISE_RE.test(`${cleanSubject} ${cleanSnippet}`),
+        };
+      })
+    );
+
+    const validItems = metaResults.filter(Boolean);
+    const triage = classifyEmails(validItems, preferences);
+    const nonPromo =
+      filterPromotions && !searchQuery
+        ? triage.importantAndNews
+        : triage.classified;
+    const selected = (nonPromo.length > 0 ? nonPromo : (filterPromotions && !searchQuery ? [] : triage.classified)).slice(0, maxSubjects);
+
+    return {
+      status: "ok",
+      unreadCount,
+      subjects: selected.map((it) => it.subject),
+      senders: selected.map((it) => it.sender),
+      previews: selected.map((it) => it.snippet).filter(Boolean),
+      items: selected,
+      filteredAds: triage.filteredAds,
+      filteredSpam: triage.filteredSpam,
+      stats: triage.stats,
+    };
   } catch (err) {
     return {
       status: "offline",

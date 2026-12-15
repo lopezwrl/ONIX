@@ -40,6 +40,10 @@ export default {
     "alarme de",
     "cancelar timer",
     "quanto tempo falta",
+    "modo foco",
+    "iniciar modo foco",
+    "iniciar pomodoro",
+    "pomodoro",
   ],
   risk: "low",
   parametersSchema: {
@@ -62,9 +66,13 @@ export default {
       return { status: "ok", reply: `Faltam ${rem} segundos no seu timer.` };
     }
 
-    const parsed = args?.seconds
+    let parsed = args?.seconds
       ? { seconds: Number(args.seconds), label: `${args.seconds} segundos` }
       : parseTimerDurationSec(ctx.rawTranscript || norm);
+
+    if (!parsed && (norm.includes("pomodoro") || norm.includes("modo foco"))) {
+      parsed = { seconds: 1500, label: "25 minutos (foco)" };
+    }
 
     if (!parsed || parsed.seconds <= 0) {
       return { status: "error", reply: "Diga a duração do timer, por exemplo: timer de 10 segundos." };

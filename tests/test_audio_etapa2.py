@@ -1089,3 +1089,32 @@ def test_etapa1_vad_15s_no_cutoff_anti_echo_and_sleep_window(monkeypatch: pytest
     assert states[-1] == OrbState.SLEEPING
 
 
+def test_extract_voice_prosody_returns_energy_and_speech_rate() -> None:
+    from python.audio.voice_pipeline import _extract_voice_prosody
+
+    t = np.linspace(0, 1.0, 16000, endpoint=False, dtype=np.float32)
+    wave = 0.25 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    prosody = _extract_voice_prosody(wave, "oi onix tudo bem", sample_rate=16000)
+    assert prosody["durationSec"] == 1.0
+    assert prosody["rms"] > 0.15
+    assert prosody["wordsPerSec"] == 4.0
+
+
+def test_piper_tts_inserts_real_silence_on_ellipsis_pauses() -> None:
+    from python.audio.tts_piper import PiperTTS
+
+    class DummyVoice:
+        def synthesize(self, text: str, syn_config=None):
+            del text, syn_config
+            yield SimpleNamespace(sample_rate=16000, audio_float_array=np.full(160, 0.2, dtype=np.float32))
+
+    tts = PiperTTS("models/piper/pt_BR-faber-medium.onnx", length_scale=1.50)
+    tts._voice = DummyVoice()
+    pcm, sr = tts.synthesize_pcm("1... 2... 3")
+    assert sr == 16000
+    # 3 chunks (480) + 2 silence gaps of 0.55s (17600)
+    assert pcm.size >= 17600 + 480
+
+
+
+

@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -29,6 +31,7 @@ from python.bridge.ws_client import BrainClient
 from python.config import load_config
 from python.security.guardrails import AuditLogger, EmergencyStopController, GuardrailManager
 from python.security.vault import SecretVault
+from python.stt.gemini_stt import GeminiSTTEngine
 from python.stt.vosk_engine import VoskEngine
 from python.stt.whisper_engine import WhisperEngine
 from python.ui.hotkey import CrossPlatformEmergencyHotkey
@@ -164,10 +167,23 @@ def get_process_ram_mb(pid: int | None = None) -> tuple[float, float]:
             k32.CloseHandle(handle)
 
 
+def _pick_available_bridge_port(host: str, preferred_port: int) -> int:
+    """Return preferred_port if free on host, otherwise reserve an available ephemeral port."""
+    for candidate in (preferred_port, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind((host, candidate))
+                return int(sock.getsockname()[1])
+        except OSError:
+            continue
+    return preferred_port
+
+
 def _start_brain_process(
     config: dict,
     vault: SecretVault,
     ephemeral_keys: bool = False,
+    port_out: dict[str, int] | None = None,
 ) -> tuple[subprocess.Popen[bytes] | None, str]:
     session_token = os.urandom(24).hex()
     if ephemeral_keys:
@@ -212,10 +228,13 @@ def _start_brain_process(
         return None, session_token
 
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    bridge_cfg = config.get("bridge", {})
+    host = str(bridge_cfg.get("host", "127.0.0.1"))
+    preferred_port = int(bridge_cfg.get("port", 8765))
     if sys.platform == "win32":
-        port = int(config.get("bridge", {}).get("port", 8765))
+        pwa_port = int(config.get("integrations", {}).get("mobile_pwa", {}).get("port", 8788))
         cleanup_ps = (
-            f"Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | "
+            f"Get-NetTCPConnection -LocalPort {preferred_port},{pwa_port} -State Listen -ErrorAction SilentlyContinue | "
             "ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; "
             "if ($p -and $p.ProcessName -eq 'node') { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }"
         )
@@ -228,20 +247,53 @@ def _start_brain_process(
             )
         except Exception:
             pass
+    active_port = _pick_available_bridge_port(host, preferred_port)
+    if active_port != preferred_port:
+        logging.getLogger("assistente.main").info(
+            "Porta %d ocupada; iniciando cérebro Node na porta livre %d.",
+            preferred_port,
+            active_port,
+        )
+    env["ASSISTENTE_BRIDGE_PORT"] = str(active_port)
+    if port_out is not None:
+        port_out["port"] = active_port
     proc = subprocess.Popen(
         ["node", str(server_js)],
         cwd=str(ROOT_DIR / "brain"),
         env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         creationflags=flags,
     )
-    time.sleep(0.4)
+    if proc.stderr is not None:
+        brain_logger = logging.getLogger("assistente.brain_proc")
+
+        def _drain_stderr() -> None:
+            try:
+                assert proc.stderr is not None
+                for raw_line in iter(proc.stderr.readline, b""):
+                    msg = raw_line.decode("utf-8", errors="replace").rstrip()
+                    if msg:
+                        brain_logger.warning("[NODE] %s", msg)
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_stderr, name="brain-stderr", daemon=True).start()
+    time.sleep(0.25)
     return proc, session_token
 
 
 def _setup_logging() -> None:
     log_path = ROOT_DIR / "data" / "assistant.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    handlers: list[logging.Handler] = [logging.FileHandler(log_path, encoding="utf-8")]
+    handlers: list[logging.Handler] = [
+        RotatingFileHandler(
+            log_path,
+            maxBytes=512 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+    ]
     if sys.stdout is not None:
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(
@@ -249,6 +301,21 @@ def _setup_logging() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=handlers,
     )
+
+
+def _cleanup_ephemeral_db(pid: int) -> None:
+    """Remove temporary SQLite/WAL files created during --ephemeral-keys runs."""
+    data_dir = ROOT_DIR / "data"
+    for suffix in ("", "-shm", "-wal"):
+        p = data_dir / f"ephemeral_{pid}.db{suffix}"
+        for attempt in range(3):
+            try:
+                if p.exists():
+                    p.unlink()
+                break
+            except OSError:
+                if attempt < 2:
+                    time.sleep(0.1)
 
 
 def _load_env() -> None:
@@ -385,6 +452,8 @@ def main(argv: list[str] | None = None) -> int:
                 brain_proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 brain_proc.kill()
+        if args.ephemeral_keys:
+            _cleanup_ephemeral_db(os.getpid())
         emergency_hotkey.unregister()
         orb.cleanup()
         app.quit()
@@ -465,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         verifier = result.get("verifier")
         tts = result.get("tts")
         whisper_engine = result.get("whisper_engine")
+        gemini_stt = result.get("gemini_stt")
 
         if not args.no_models and not args.no_mic and vosk_engine and verifier and tts:
             pipeline = VoicePipeline(
@@ -481,13 +551,16 @@ def main(argv: list[str] | None = None) -> int:
                 request_pin=pin_bridge.request_pin,
                 on_quit_app=lambda: orb.quit_requested.emit(),
                 whisper_engine=whisper_engine,  # type: ignore[arg-type]
+                gemini_stt=gemini_stt,  # type: ignore[arg-type]
                 emergency_controller=emergency_controller,
+                on_chat_message=lambda role, text: orb.chat_message_received.emit(role, text),
             )
             state["pipeline"] = pipeline
             orb.quit_requested.connect(quit_app)
             orb.manual_trigger_requested.connect(pipeline.trigger_manual_listen)
             orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
             orb.continuous_mode_toggled.connect(pipeline.set_continuous_mode)
+            orb.text_command_submitted.connect(pipeline.submit_text_command)
             pipeline.start()
 
     init_bridge.ready.connect(_on_init_ready)
@@ -502,20 +575,26 @@ def main(argv: list[str] | None = None) -> int:
         def start_brain() -> tuple[subprocess.Popen[bytes] | None, BrainClient]:
             session_token = os.environ.get("ASSISTENTE_SESSION_TOKEN", "")
             brain_proc: subprocess.Popen[bytes] | None = None
-            if not args.no_brain:
+            port_box = {"port": int(bridge_cfg.get("port", 8765))}
+            if not args.no_brain and not state["shutting_down"]:
                 brain_proc, session_token = _start_brain_process(
                     config,
                     vault,
                     ephemeral_keys=args.ephemeral_keys,
+                    port_out=port_box,
                 )
+                state["brain_proc"] = brain_proc
             client = BrainClient(
                 host=str(bridge_cfg.get("host", "127.0.0.1")),
-                port=int(bridge_cfg.get("port", 8765)),
+                port=port_box["port"],
                 session_token=session_token,
             )
-            if not args.no_brain:
-                client.connect(timeout=8.0)
-            state["brain_proc"] = brain_proc
+            if not args.no_brain and not state["shutting_down"]:
+                if not client.connect(timeout=12.0):
+                    logging.getLogger("assistente.main").warning(
+                        "Falha inicial ao conectar WebSocket do cérebro Node (poll=%s)",
+                        brain_proc.poll() if brain_proc is not None else "none",
+                    )
             state["brain_client"] = client
             return brain_proc, client
 
@@ -563,6 +642,33 @@ def main(argv: list[str] | None = None) -> int:
                 download_root=ROOT_DIR / str(stt_cfg.get("whisper_dir", "models/whisper")),
             )
 
+        gemini_stt: GeminiSTTEngine | None = None
+        if bool(stt_cfg.get("gemini_stt_enabled", True)) and not bool(config.get("privacy", {}).get("offline_only", False)):
+            gemini_stt = GeminiSTTEngine(
+                vault=None if args.ephemeral_keys else vault,
+                model=str(stt_cfg.get("gemini_model", "auto")),
+                custom_vocab=[
+                    str(config.get("profile", {}).get("assistant_name", "Ônix")),
+                    str(config.get("profile", {}).get("owner_name", "Loreny")),
+                    "Nicoly",
+                    "WhatsApp",
+                    "YouTube Music",
+                    "Gmail",
+                    "GitHub",
+                    "Brave",
+                    "TeamViewer",
+                ],
+            )
+
+        should_preload_whisper = (
+            whisper_engine is not None
+            and (
+                bool(stt_cfg.get("whisper_preload", False))
+                or gemini_stt is None
+                or not gemini_stt.is_ready
+            )
+        )
+
         def load_verifier() -> None:
             if not args.ephemeral_keys:
                 verifier.load()
@@ -583,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
             f_models = []
             if not args.no_models:
                 f_models.append(pool.submit(vosk_engine.load))
-                if whisper_engine is not None:
+                if should_preload_whisper and whisper_engine is not None:
                     f_models.append(pool.submit(whisper_engine.load))
                 f_models.append(pool.submit(load_verifier))
                 f_models.append(pool.submit(tts.load))
@@ -600,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
             "verifier": verifier,
             "tts": tts,
             "whisper_engine": whisper_engine,
+            "gemini_stt": gemini_stt,
         })
 
     threading.Thread(target=_bootstrap_worker, name="onix-bootstrap", daemon=True).start()

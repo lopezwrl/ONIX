@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { openUrlInBrowser } from "../src/os_helpers.js";
 
 const ALLOWLISTED_SITES = {
   "youtube music": "https://music.youtube.com",
@@ -8,6 +8,13 @@ const ALLOWLISTED_SITES = {
   outlook: "https://outlook.live.com",
   google: "https://www.google.com",
   whatsapp: "https://web.whatsapp.com",
+  "google agenda": "https://calendar.google.com",
+  agenda: "https://calendar.google.com",
+  calendar: "https://calendar.google.com",
+  tarefas: "https://tasks.google.com",
+  drive: "https://drive.google.com",
+  chatgpt: "https://chatgpt.com",
+  gemini: "https://gemini.google.com",
 };
 
 export default {
@@ -23,8 +30,15 @@ export default {
     "abrir youtube music",
     "tocar no youtube music",
     "tocar musica",
+    "toca musica",
+    "toca uma musica",
+    "tocar uma musica",
     "toque uma musica",
     "colocar musica",
+    "coloca uma musica",
+    "bota uma musica",
+    "bota musica",
+    "toca uma playlist",
     "ouvir musica",
     "tocar ",
     "tocar no youtube",
@@ -36,6 +50,12 @@ export default {
     "abrir gmail",
     "entre no gmail",
     "abrir outlook",
+    "abrir agenda",
+    "abrir google agenda",
+    "abrir tarefas",
+    "abrir drive",
+    "abrir gemini",
+    "abrir chatgpt",
     "pesquisar no google",
     "buscar no google",
   ],
@@ -54,9 +74,10 @@ export default {
     let label = "navegador";
 
     const isMusicPlay =
-      norm.includes("tocar") ||
+      /\b(toca|tocar|toque)\b/.test(norm) ||
       norm.includes("colocar musica") ||
       norm.includes("ouvir musica") ||
+      (String(args?.site || "").toLowerCase() === "youtube music") ||
       (norm.includes("youtube music") && Boolean(args?.query));
 
     if (isMusicPlay) {
@@ -64,7 +85,7 @@ export default {
       const song = raw
         .replace(/^(onix|computador|assistente)?\s*/i, "")
         .replace(
-          /\b(tocar|toca|toque|colocar|coloca|coloque|botar|bota|ouvir|poderia|pode|quero|por favor|para|pra|uma|um|alguma|algum|musica|música|no|na|do|da|youtube music|youtube)\b/gi,
+          /\b(tocar|toca|toque|touca|colocar|coloca|coloque|botar|bota|ouvir|escutar|poderia|pode|preciso|quero|gostaria|que|voce|você|me|por favor|para|pra|uma|um|uns|umas|alguma|algum|aleatorio|aleatória|aleatoria|qualquer|musica|música|musicas|músicas|no|na|do|da|de|youtube music|youtube)\b/gi,
           " "
         )
         .replace(/[.,!?]+/g, " ")
@@ -79,6 +100,27 @@ export default {
       } else {
         url = ALLOWLISTED_SITES["youtube music"];
         label = "YouTube Music";
+      }
+      if (!ctx.dryRun && !useYt) {
+        const randomQueries = ["lo-fi beats", "jazz instrumental", "synthwave chill", "acoustic chill"];
+        const effectiveQuery = song || randomQueries[Math.floor(Math.random() * randomQueries.length)];
+        try {
+          const fetchImpl = ctx.fetchFn || fetch;
+          const res = await fetchImpl(
+            `https://www.youtube.com/results?search_query=${encodeURIComponent(effectiveQuery)}`,
+            { signal: AbortSignal.timeout(2500) }
+          );
+          if (res?.ok) {
+            const html = await res.text();
+            const m = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+            if (m?.[1]) {
+              url = `https://music.youtube.com/watch?v=${m[1]}&list=RD${m[1]}`;
+              label = song ? `${song} no YouTube Music` : `${effectiveQuery} no YouTube Music`;
+            }
+          }
+        } catch {
+          // Fallback to search/home URL if lookup times out
+        }
       }
     } else if (args?.query || norm.includes("pesquisar no google") || norm.includes("buscar no google")) {
       const q = String(
@@ -108,17 +150,12 @@ export default {
     }
 
     const profile = ctx.systemProfile || {};
-    const browserPath = profile.defaultBrowserPath || profile.installedBrowsers?.brave;
-    if (browserPath) {
-      execFile(browserPath, [url], { shell: false, windowsHide: false }, () => {});
-    } else {
-      execFile(
-        "powershell.exe",
-        ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `Start-Process '${url}'`],
-        { shell: false, windowsHide: true }
-      );
-    }
+    openUrlInBrowser(url, ctx);
     const browserName = profile.defaultBrowser || "navegador padrão";
-    return { status: "ok", reply: `Abrindo ${label} no ${browserName}.` };
+    return {
+      status: "ok",
+      ...(isMusicPlay ? { controlAction: "media_started" } : {}),
+      reply: `Abrindo ${label} no ${browserName}.`,
+    };
   },
 };

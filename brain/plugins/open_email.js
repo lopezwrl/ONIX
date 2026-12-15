@@ -1,8 +1,13 @@
-import { execFile } from "node:child_process";
+import { openUrlInBrowser } from "../src/os_helpers.js";
+
+const PROVIDER_URLS = {
+  gmail: "https://mail.google.com",
+  outlook: "https://outlook.live.com",
+};
 
 export default {
   name: "open_email",
-  description: "Abre o aplicativo/cliente padrão de e-mail do sistema.",
+  description: "Abre o Gmail ou cliente de e-mail configurado no navegador padrão.",
   phrases: [
     "abrir email",
     "abre email",
@@ -12,6 +17,11 @@ export default {
     "abrir o email",
     "abre o e-mail",
     "abrir o e-mail",
+    "abrir gmail",
+    "abre o gmail",
+    "ver meus emails",
+    "ver meus e-mails",
+    "abrir caixa de entrada",
   ],
   risk: "low",
   parametersSchema: {
@@ -20,14 +30,13 @@ export default {
     properties: {},
   },
   async execute(_args, ctx) {
+    const provider = String(ctx.config?.integrations?.email?.provider || "gmail").toLowerCase();
+    const url = PROVIDER_URLS[provider] || PROVIDER_URLS.gmail;
     if (ctx.dryRun) {
-      return { status: "ok", reply: "Abriria o cliente de e-mail padrão." };
+      return { status: "ok", reply: `Abriria sua caixa de e-mail (${url}).`, url };
     }
-    execFile(
-      "powershell.exe",
-      ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Process 'mailto:'"],
-      { shell: false, windowsHide: true }
-    );
-    return { status: "ok", reply: "Abrindo seu aplicativo de e-mail." };
+    openUrlInBrowser(url, ctx);
+    const label = provider === "outlook" ? "Outlook" : "Gmail";
+    return { status: "ok", reply: `Abrindo seu ${label}.`, url };
   },
 };

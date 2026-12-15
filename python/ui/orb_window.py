@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from python.audio.mic_monitor import MicMonitor
 from python.config import DEFAULT_CONFIG_PATH
 from python.ui.history_dialog import HistoryDialog
 from python.ui.pin_dialog import PinVerificationDialog
+from python.ui.quick_chat import QuickChatDrawer
 from python.ui.states import STATE_VISUALS, OrbState
 
 TAU = 2.0 * math.pi
@@ -91,6 +94,8 @@ class FloatingOrbWindow(QWidget):
     manual_trigger_requested = pyqtSignal()
     voice_lock_toggled = pyqtSignal(bool)
     continuous_mode_toggled = pyqtSignal(bool)
+    text_command_submitted = pyqtSignal(str, bool)
+    chat_message_received = pyqtSignal(str, str)
     quit_requested = pyqtSignal()
 
     def __init__(
@@ -160,6 +165,18 @@ class FloatingOrbWindow(QWidget):
         self._timer.setInterval(max(33, int(1000 / self.max_fps)))
         self._timer.timeout.connect(self._on_tick)
 
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.setInterval(200)
+        self._click_timer.timeout.connect(self.toggle_quick_chat)
+
+        profile = config.get("profile", {})
+        assistant_name = str(profile.get("assistant_name") or config.get("stt", {}).get("assistant_name") or "Ônix")
+        owner_name = str(profile.get("owner_name") or "Loreny")
+        self.quick_chat = QuickChatDrawer(assistant_name=assistant_name, owner_name=owner_name)
+        self.quick_chat.message_submitted.connect(self._on_quick_chat_submit)
+        self.chat_message_received.connect(self.quick_chat.append_message)
+
         self._move_to_corner()
         self._update_tooltip()
         self._timer.start()
@@ -198,6 +215,7 @@ class FloatingOrbWindow(QWidget):
                     self.raise_()
             self._update_tooltip()
             self._last_render_key = None
+            self.quick_chat.set_orb_state(new_state)
             self.update()
 
     def set_speaking_level(self, level: float) -> None:
@@ -207,7 +225,46 @@ class FloatingOrbWindow(QWidget):
         name = str(self.config.get("stt", {}).get("assistant_name", "Ônix"))
         label = STATE_VISUALS[self._state].label_pt
         suffix = " (Escuta pausada)" if self._is_paused else ""
-        self.setToolTip(f"{name}: {label}{suffix}\nDuplo clique: falar agora | Clique: menu")
+        self.setToolTip(
+            f"{name}: {label}{suffix}\n"
+            "Clique: abrir campo de comando | Duplo clique: falar agora | Botão direito: menu"
+        )
+
+    def toggle_quick_chat(self) -> None:
+        if self.quick_chat.is_open:
+            self.quick_chat.animate_close()
+        else:
+            self.quick_chat.animate_open(self.frameGeometry())
+
+    def _on_quick_chat_submit(self, text: str, speak_reply: bool) -> None:
+        if self.receivers(self.text_command_submitted) > 0:
+            self.text_command_submitted.emit(text, speak_reply)
+            return
+        if self.brain_client is None or not getattr(self.brain_client, "is_connected", False):
+            self.quick_chat.append_message("assistant", "Cérebro local ainda conectando. Tente em instantes.")
+            return
+
+        def _worker() -> None:
+            self.state_requested.emit(OrbState.THINKING)
+            try:
+                resp = self.brain_client.request(
+                    {
+                        "type": "command",
+                        "text": text,
+                        "confidence": 1.0,
+                        "speakerVerified": True,
+                        "speakerEnrolled": False,
+                        "speakerScore": 1.0,
+                        "timestamp": datetime.now().isoformat(),
+                    }
+                )
+                reply = str(resp.get("reply") or "Comando processado.")
+            except Exception as exc:
+                reply = f"Falha ao enviar comando: {exc}"
+            self.chat_message_received.emit("assistant", reply)
+            self.state_requested.emit(OrbState.SLEEPING)
+
+        threading.Thread(target=_worker, name="orb-quick-chat", daemon=True).start()
 
     def toggle_pause(self) -> None:
         self._is_paused = not self._is_paused
@@ -366,6 +423,7 @@ class FloatingOrbWindow(QWidget):
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._click_timer.stop()
             self.manual_trigger_requested.emit()
             event.accept()
 
@@ -388,6 +446,7 @@ class FloatingOrbWindow(QWidget):
                 self._was_dragged = True
             if self._was_dragged:
                 self.move(current - self._drag_origin)
+                self.quick_chat.reposition_near(self.frameGeometry())
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -399,7 +458,7 @@ class FloatingOrbWindow(QWidget):
             if self.draggable:
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
             if not was_dragged:
-                self._show_menu(event.globalPosition().toPoint())
+                self._click_timer.start()
             event.accept()
 
     def _show_menu(self, global_pos: QPoint) -> None:
@@ -411,6 +470,12 @@ class FloatingOrbWindow(QWidget):
 
         talk_action = menu.addAction("Falar agora")
         talk_action.triggered.connect(self.manual_trigger_requested.emit)
+
+        chat_action = menu.addAction("Abrir campo de comando")
+        chat_action.triggered.connect(self.toggle_quick_chat)
+
+        recenter_bar_action = menu.addAction("Reancorar campo perto do Ônix")
+        recenter_bar_action.triggered.connect(lambda: self.quick_chat.reset_position(self.frameGeometry()))
 
         pause_text = "Retomar escuta" if self._is_paused else "Pausar escuta"
         pause_action = menu.addAction(pause_text)
@@ -530,6 +595,9 @@ class FloatingOrbWindow(QWidget):
             self._on_quit()
 
     def cleanup(self) -> None:
+        self._click_timer.stop()
         self._timer.stop()
+        if hasattr(self, "quick_chat") and self.quick_chat is not None:
+            self.quick_chat.close()
         if self.mic_monitor is not None:
             self.mic_monitor.stop()

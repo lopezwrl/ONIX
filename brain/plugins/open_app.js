@@ -17,6 +17,27 @@ const LINUX_ALIASES = {
   whatsapp: "whatsapp",
 };
 
+const WIN_APP_ALIASES = {
+  word: "winword",
+  "microsoft word": "winword",
+  excel: "excel",
+  "microsoft excel": "excel",
+  powerpoint: "powerpnt",
+  "power point": "powerpnt",
+  "microsoft powerpoint": "powerpnt",
+  brave: "brave",
+  brav: "brave",
+  "navegador brave": "brave",
+  chrome: "chrome",
+  "google chrome": "chrome",
+  edge: "msedge",
+  "microsoft edge": "msedge",
+  vscode: "code",
+  "vs code": "code",
+  spotify: "spotify",
+  discord: "discord",
+};
+
 export default {
   name: "open_app",
   description: "Abre um aplicativo instalado no PC (ex.: TeamViewer, WhatsApp, Bloco de Notas, Calculadora).",
@@ -66,8 +87,8 @@ export default {
       return { status: "denied", reply: "Use o comando abrir terminal para abrir o console." };
     }
 
-    // 1. Check static config allowlist
-    let target = allowlist[query];
+    // 1. Check static config allowlist or Windows common app aliases
+    let target = allowlist[query] || (getPlatform(ctx) === "win32" ? WIN_APP_ALIASES[query] : null);
     let matchedName = query;
 
     // 2. Check scanned installed Windows apps (exact or partial match on Start Menu / Store apps)
@@ -167,6 +188,14 @@ export default {
 
     if (target.startsWith("shell:AppsFolder\\") || target.endsWith(".lnk")) {
       execFile("explorer.exe", [target], { shell: false }, () => {});
+    } else if (/^[a-z0-9_.-]+$/i.test(target) && !target.includes("\\") && !target.includes("/") && !target.endsWith(".exe")) {
+      const safeTarget = target.replace(/[^a-z0-9_.-]/gi, "");
+      execFile(
+        "powershell.exe",
+        ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `Start-Process '${safeTarget}'`],
+        { shell: false, windowsHide: true },
+        () => {}
+      );
     } else {
       execFile(target, [], { shell: false, windowsHide: false }, () => {});
     }

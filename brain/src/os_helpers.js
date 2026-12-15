@@ -54,3 +54,26 @@ export async function tryExecChain(candidates, execFn = nodeExecFile) {
   }
   return { ...lastResult, allMissing };
 }
+
+export function openUrlInBrowser(url, ctx = {}, execFn = nodeExecFile) {
+  const safeUrl = String(url || "").trim();
+  if (!safeUrl.startsWith("https://")) {
+    return false;
+  }
+  const profile = ctx?.systemProfile || {};
+  const browserPath = profile.defaultBrowserPath || profile.installedBrowsers?.brave;
+  if (browserPath) {
+    execFn(browserPath, [safeUrl], { shell: false, windowsHide: false }, () => {});
+    return true;
+  }
+  if (getPlatform(ctx) === "win32") {
+    execFn(
+      "powershell.exe",
+      ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `Start-Process '${safeUrl.replace(/'/g, "''")}'`],
+      { shell: false, windowsHide: true },
+      () => {}
+    );
+    return true;
+  }
+  return false;
+}

@@ -46,14 +46,17 @@ export async function startBrainServer({
   if (host !== "127.0.0.1" && host !== "localhost") {
     throw new Error(`Host inválido para WebSocket local: ${host}`);
   }
-  const port = Number(portOverride ?? config?.bridge?.port ?? 8765);
+  const port = Number(portOverride ?? process.env.ASSISTENTE_BRIDGE_PORT ?? config?.bridge?.port ?? 8765);
 
   const dbPath = path.resolve(rootDir, dbPathOverride || config?.database?.path || "data/assistant.db");
   const db = new EncryptedDatabase(dbPath, dbKey);
 
-  const retentionDays = Number(config?.privacy?.history_retention_days ?? 30);
-  if (retentionDays > 0) {
-    db.purgeOlderThan(retentionDays);
+  const retentionDays = Number(config?.privacy?.history_retention_days ?? 7);
+  const maxHistoryRows = Number(config?.privacy?.history_max_rows ?? 500);
+  if (retentionDays > 0 || maxHistoryRows > 0) {
+    db.purgeOlderThan(retentionDays, maxHistoryRows);
+  } else {
+    db.compact();
   }
 
   const egressPath = path.resolve(rootDir, egressPathOverride || config?.egress?.log_path || "data/egress_log.jsonl");
@@ -71,8 +74,6 @@ export async function startBrainServer({
       : [],
   });
 
-  const systemProfile = await detectSystemProfile();
-
   const router = new CommandRouter({
     config,
     rootDir,
@@ -81,7 +82,7 @@ export async function startBrainServer({
     pluginRegistry,
     egressLogger,
     verifyRemotePin: makeRemotePinVerifier(),
-    systemProfile,
+    systemProfile: null,
   });
 
   const telegramBot = new TelegramBotBridge({ router, egressLogger });
@@ -100,8 +101,13 @@ export async function startBrainServer({
       token: pwaToken,
       router,
     });
-    const info = await mobilePwa.start();
-    router.mobilePwaInfo = info;
+    try {
+      const info = await mobilePwa.start();
+      router.mobilePwaInfo = info;
+    } catch (err) {
+      console.error("[mobile_pwa] Falha ao iniciar painel celular:", err?.message || err);
+      mobilePwa = null;
+    }
   }
 
   const httpServer = http.createServer((_req, res) => {
@@ -137,9 +143,26 @@ export async function startBrainServer({
     });
   });
 
-  await new Promise((resolve) => {
-    httpServer.listen(port, host, resolve);
+  await new Promise((resolve, reject) => {
+    const onErr = (err) => {
+      httpServer.off("listening", onOk);
+      reject(err);
+    };
+    const onOk = () => {
+      httpServer.off("error", onErr);
+      resolve();
+    };
+    httpServer.once("error", onErr);
+    httpServer.once("listening", onOk);
+    httpServer.listen(port, host);
   });
+
+  // Populate installed apps/browser asynchronously so Python WebSocket connects immediately (<100ms)
+  const profilePromise = detectSystemProfile()
+    .then((prof) => {
+      router.systemProfile = prof;
+    })
+    .catch(() => {});
 
   const actualPort = httpServer.address().port;
 
@@ -150,6 +173,7 @@ export async function startBrainServer({
     router,
     pluginRegistry,
     async close() {
+      await profilePromise.catch(() => {});
       telegramBot.stop();
       if (mobilePwa) await mobilePwa.close();
       for (const client of wss.clients) {

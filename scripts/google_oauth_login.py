@@ -24,13 +24,17 @@ if str(ROOT_DIR) not in sys.path:
 from python.security.vault import SecretVault
 
 SCOPE_PRESETS = {
-    "email": ["https://www.googleapis.com/auth/gmail.readonly"],
+    "email": [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
+    ],
     "calendar": [
         "https://www.googleapis.com/auth/calendar.events",
         "https://www.googleapis.com/auth/tasks",
     ],
     "all": [
         "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
         "https://www.googleapis.com/auth/calendar.events",
         "https://www.googleapis.com/auth/tasks",
     ],
@@ -94,7 +98,7 @@ def refresh_access_token(vault: SecretVault) -> str | None:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         access_tok = data.get("access_token")
         if access_tok:

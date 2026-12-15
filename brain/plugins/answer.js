@@ -9,9 +9,14 @@ export default {
     required: ["text"],
     properties: {
       text: { type: "string", minLength: 1, maxLength: 1200 },
+      pacing: { type: "string", enum: ["normal", "slow"] },
     },
   },
   async execute(args) {
-    return { status: "ok", reply: String(args.text || "").trim() };
+    const out = { status: "ok", reply: String(args.text || "").trim() };
+    if (args?.pacing === "slow") {
+      out.controlAction = "tts_pace_once_slow";
+    }
+    return out;
   },
 };

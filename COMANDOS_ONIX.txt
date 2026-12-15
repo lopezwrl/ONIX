@@ -1,0 +1,404 @@
+================================================================================
+CATÁLOGO COMPLETO DE COMANDOS E RECURSOS DO ÔNIX (ASSISTENTE PESSOAL)
+Repositório: https://github.com/lopezwrl/ONIX
+================================================================================
+
+Este arquivo reúne todos os comandos de voz, atalhos, controles da interface,
+skills Python, plugins do cérebro Node.js, integrações e scripts utilitários
+disponíveis atualmente no Ônix.
+
+--------------------------------------------------------------------------------
+1. ATIVAÇÃO, ATALHOS, EMERGÊNCIA E CONTROLES DA BOLINHA
+--------------------------------------------------------------------------------
+[Palavras de ativação por voz (Wake Words)]
+- "Ônix"
+- "Computador"
+- "Assistente"
+
+[Parada de emergência (corta áudio, fala e ações na hora)]
+- Por voz: "silêncio total", "para tudo", "pare tudo", "cancelar tudo"
+- Atalho global no teclado: Ctrl+Alt+Shift+K
+
+[Confirmação e cancelamento por voz (para ações de risco médio/alto)]
+- Confirmar: "sim", "confirmo", "confirmar", "pode", "positivo", "autorizo", "ok"
+- Cancelar: "não", "cancelar", "cancela", "negativo", "pare"
+
+[Controles com o mouse na bolinha flutuante]
+- Clique esquerdo simples (sem arrastar): abre ou fecha o Campo de Comando minimalista
+  (sem balões de chat de IA — você digita e o Ônix responde falando; arrastável
+  pela alça lateral "⋮⋮" para qualquer canto da tela)
+- Duplo clique esquerdo: abre escuta manual por voz imediatamente
+- Clique direito: abre o menu:
+  * Falar agora | Abrir campo de comando | Reancorar campo perto do Ônix | Pausar/Retomar escuta
+  * Gestão -> Ver histórico | Painel Celular (Wi-Fi) | Configurações (JSON)
+  * Ativação -> Alternar E-mail (OAuth) | Agenda Google (OAuth) | Gemini API | TikTok (API Oficial)
+  * Alteração -> Modo atento (sem wake word) | Exigir só minha voz | Ocultar quando dormindo | Testar cor/estado
+  * Sair
+- Arrastar com o botão esquerdo: reposiciona a bolinha (ou arraste o campo para qualquer canto)
+
+--------------------------------------------------------------------------------
+2. MODO ATENTO, MODO DE ESPERA E ENCERRAMENTO
+--------------------------------------------------------------------------------
+[attention_mode] (risco: baixo)
+- Ativar modo contínuo (falar sem repetir "Ônix"):
+  "fique atento", "ficar atento", "modo atento", "atenção total"
+- Desativar modo contínuo / voltar ao modo dormindo:
+  "descansar", "parar de escutar", "modo dormindo"
+
+[Modo de espera no pipeline de voz]
+- "dorme", "pode dormir", "vai dormir", "modo de espera"
+
+[goodbye] (risco: baixo)
+- Encerra o Ônix completamente e fecha a bolinha da tela:
+  "por hoje é só", "ônix por hoje é só", "pode descansar",
+  "encerrar ônix", "desligar assistente", "tchau ônix"
+
+--------------------------------------------------------------------------------
+3. IDENTIDADE, APRESENTAÇÃO E CONVERSA LIVRE
+--------------------------------------------------------------------------------
+[briefing] (risco: baixo — resumo completo sob demanda)
+- Cumprimento rápido ao acordar ("Ônix") reconhece Loreny sem despejar RAM ou clima.
+- Quando pedido explicitamente, resume tarefas do Google, compromissos, notas locais,
+  timers ativos e e-mails recebidos no Gmail:
+  "oi ônix, o que temos para hoje", "o que temos para hoje", "o que temos pra hoje",
+  "tarefas de hoje", "quais são as tarefas de hoje", "quais mensagens chegaram",
+  "novidades de hoje", "resumo do meu dia", "resumo do dia", "como está meu dia",
+  "briefing do dia", "me atualiza de tudo"
+
+[identity] (risco: baixo)
+- Apresentação completa (ex.: ao gravar vídeo):
+  "se apresente", "apresente-se", "estou gravando", "gravando um vídeo"
+- Cumprimentos e identidade:
+  "oi ônix", "olá ônix", "bom dia ônix", "boa tarde ônix", "boa noite ônix",
+  "qual seu nome", "qual é o seu nome", "quem é você",
+  "quem é sua desenvolvedora", "quem te desenvolveu",
+  "quem é seu dono", "para quem você trabalha"
+- Idade / data de criação:
+  "qual sua idade", "qual a sua idade", "quantos anos você tem", "quando você nasceu"
+- Serviços / comandos disponíveis (resumo falado):
+  "o que você pode fazer", "o que você faz", "quais seus serviços",
+  "quais são seus serviços", "quais seus comandos"
+- Repositório GitHub / mais informações:
+  "qual nosso github", "qual o nosso github", "nome do nosso github",
+  "qual é o github", "mais informações", "me dê mais informações"
+- Easter egg / pessoa autorizada:
+  "quem é nicole", "quem é nicoly", "quem é a nicole", "quem é a nicoly"
+
+[answer] (risco: baixo)
+- Perguntas gerais e conversação livre:
+  Qualquer pergunta aberta, conversa, explicação ou dúvida interpretada pelo
+  Gemini / LLM local (com memória recente dos últimos turnos da conversa).
+
+--------------------------------------------------------------------------------
+4. MODO DITADO E DIGITAÇÃO NA TELA
+--------------------------------------------------------------------------------
+[Modo ditado contínuo em tempo real (voice_pipeline / skill dictation)] (seguro)
+- Iniciar: "modo ditado", "começar ditado", "iniciar ditado"
+- Pausar: "pausar ditado", "pausa ditado"
+- Retomar: "retomar ditado", "continuar ditado"
+- Encerrar: "terminar ditado", "parar ditado", "encerrar ditado"
+  (Enquanto ativo, tudo que você falar é digitado na janela em foco.)
+
+[dictate] (risco: médio — pede confirmação por voz antes de colar)
+- Digitar/colar texto específico na janela ativa:
+  "digite <texto>", "escreva <texto>", "digitar mensagem <texto>", "escrever texto <texto>"
+
+--------------------------------------------------------------------------------
+5. APLICATIVOS, PASTAS, TERMINAL, PROJETOS E ARQUIVOS
+--------------------------------------------------------------------------------
+[open_app] (risco: baixo)
+- Aplicativos fixos e detectados automaticamente no Menu Iniciar / Windows Store:
+  "abrir bloco de notas", "abra bloco de notas", "abre bloco de notas", "abrir notepad"
+  "abrir calculadora", "abra a calculadora", "abre calculadora"
+  "abrir explorador", "abra o explorador", "abre explorador"
+  "abrir whatsapp", "abra o whatsapp", "abre o whatsapp"
+  "abrir teamviewer", "abra o teamviewer", "abre o teamviewer"
+  "abrir aplicativo <nome>", "abre o aplicativo <nome>"
+
+[app_control (Skill Python)] (abrir: seguro | fechar: sensível — pede confirmação)
+- Abrir app/programa/pasta: "abrir aplicativo <nome>", "abrir app <nome>",
+  "abrir programa <nome>", "abrir pasta <caminho>"
+- Fechar app: "fechar aplicativo <nome>", "fechar app <nome>"
+
+[open_folder] (risco: baixo)
+- Abrir pastas permitidas:
+  "abrir pasta documentos", "abrir pasta downloads",
+  "abrir área de trabalho", "abrir pasta do projeto"
+
+[open_terminal] (risco: médio — pede confirmação)
+- Abrir console:
+  "abrir terminal", "abre terminal", "abre o terminal", "abrir o terminal",
+  "abrir powershell", "abrir terminal como administrador"
+
+[project_create] (risco: baixo)
+- Criar pasta de projeto com README.md inicial (em Projetos-GitHub):
+  "criar projeto <nome>", "nova pasta de projeto <nome>", "criar pasta de projeto <nome>"
+
+[desktop_file] (risco: baixo)
+- Criar arquivo .txt na Área de Trabalho com texto ou resumo gerado:
+  "criar arquivo na área de trabalho", "arquivo txt na área de trabalho",
+  "salvar na área de trabalho"
+
+--------------------------------------------------------------------------------
+6. NAVEGADOR, SITES, FAVORITOS, MÚSICA E MÍDIA
+--------------------------------------------------------------------------------
+[open_browser] (risco: baixo — apenas URLs HTTPS permitidas)
+- Navegador e busca no Google:
+  "abrir navegador", "abra o navegador", "abre o navegador",
+  "abrir brave", "abra o brave", "abrir google",
+  "pesquisar no google <termo>", "buscar no google <termo>"
+- Sites diretos:
+  "abrir youtube", "entre no youtube", "tocar no youtube <termo>"
+  "abrir youtube music"
+  "abrir github", "entre no github", "entra no github"
+  "abrir gmail", "entre no gmail", "abrir outlook"
+  "abrir agenda", "abrir google agenda", "abrir tarefas", "abrir drive"
+  "abrir chatgpt", "abrir gemini"
+- Músicas no YouTube Music:
+  "tocar música", "toca música", "toca uma música", "tocar uma música",
+  "toque uma música", "colocar música", "ouvir música",
+  "tocar no youtube music <música/artista>", "tocar <música> do <artista>"
+
+[open_bookmarks] (risco: baixo)
+- Favoritos do navegador Brave:
+  "entre nos favoritos", "entrar nos favoritos", "abrir favoritos",
+  "abre os favoritos", "abrir favorito <nome>", "meus favoritos"
+
+[media_control] (risco: baixo)
+- Controlar reprodução de mídia no sistema:
+  "pausar música", "pause a música", "pausa a música", "pausa", "pause",
+  "continuar música", "dar play", "coloca para tocar", "colocar para tocar", "bota para tocar",
+  "próxima música", "pular música", "música anterior", "tocar de novo", "repetir música"
+
+[browser_nav e media_youtube (Skills Python / Playwright)] (seguro)
+- Navegação e leitura de páginas web:
+  "abrir site <url>", "abrir url <url>", "pesquisar no navegador <termo>",
+  "listar abas", "trocar aba <número/nome>", "nova aba", "fechar aba",
+  "ler página", "pesquisar e resumir <assunto>"
+- YouTube / YouTube Music via Playwright:
+  "procurar no youtube <termo>", "toca uma música aleatória",
+  "toca uma playlist aleatória", "tocar playlist"
+
+--------------------------------------------------------------------------------
+7. CONTROLE DE JANELAS E ÁREA DE TRABALHO
+--------------------------------------------------------------------------------
+[window_control / window_management] (risco: baixo; com autoproteção do Ônix/terminal/IDE)
+- "mostrar área de trabalho", "minimizar tudo"
+- "minimizar janela", "maximizar janela", "restaurar janela"
+- "alternar janela", "trocar janela", "listar janelas"
+- "nova aba", "abrir nova aba", "fechar aba", "fecha essa aba"
+- "fechar janela", "fechar todas as abas", "fechar tudo"
+
+--------------------------------------------------------------------------------
+8. SAÚDE DO PC, MANUTENÇÃO, ENERGIA, VOLUME E BRILHO
+--------------------------------------------------------------------------------
+[pc_health] (risco: baixo)
+- Diagnóstico completo (CPU %, RAM usada/livre, disco C:, top 3 processos que mais consomem RAM, pasta Temp, updates):
+  "saúde do computador", "diagnóstico do computador", "diagnóstico do pc",
+  "como está o processador", "como está a cpu", "uso de cpu",
+  "por que está travando", "o que está puxando memória", "qual programa puxa mais memória",
+  "tem algo para limpar", "verificar atualizações", "tem atualização"
+
+[system_status / system_info] (risco: baixo)
+- Memória RAM e resumo do sistema:
+  "quanto de memória eu tenho", "quanto de memória ram", "como está a memória",
+  "status do computador", "status do sistema", "info do sistema", "resumo do sistema"
+
+[pc_clean_temp] (risco: médio — pede confirmação)
+- Limpar arquivos temporários do usuário:
+  "limpar computador", "limpar arquivos temporários", "limpar memória temporária"
+
+[pc_maintenance_high] (risco: alto — exige confirmação por voz + PIN)
+- Esvaziar Lixeira, desfragmentar disco ou atualizar apps via winget:
+  "limpar a lixeira", "esvaziar lixeira", "esvaziar a lixeira",
+  "desfragmentar o computador", "desfragmentar disco", "otimizar disco",
+  "atualizar programas", "instalar atualizações"
+
+[system_power] (risco: alto — exige confirmação por voz + PIN)
+- Energia do computador:
+  "desligar computador", "desligar o pc", "reiniciar computador",
+  "colocar computador para descansar", "suspender computador", "hibernar computador"
+
+[volume] (risco: baixo)
+- Áudio do sistema:
+  "aumentar volume", "abaixar volume", "diminuir volume", "mutar som", "tirar o som"
+
+[brightness] (risco: baixo — Windows WMI)
+- Brilho da tela:
+  "aumentar brilho", "subir brilho", "abaixar brilho", "diminuir brilho",
+  "ajustar brilho <porcentagem>"
+
+--------------------------------------------------------------------------------
+9. HORA, DATA, CLIMA, CALCULADORA, TIMERS E NOTAS
+--------------------------------------------------------------------------------
+[quick_tools] (risco: baixo — atalhos rápidos do Windows)
+- Bloquear tela: "bloquear tela", "bloquear computador", "trancar tela"
+- Captura de tela: "tirar print", "print da tela", "capturar tela"
+- Área de transferência: "ler área de transferência", "o que eu copiei"
+
+[clock] (risco: baixo — offline)
+- "que horas são", "qual a hora", "hora atual", "que dia é hoje", "qual a data", "data atual"
+
+[weather] (risco: baixo — Open-Meteo, detecta sua cidade automaticamente / Piauí padrão)
+- "como está o tempo", "qual o clima", "qual é o clima", "clima de hoje",
+  "previsão do tempo", "qual a temperatura", "vai chover hoje",
+  "clima hoje", "clima em <cidade>"
+
+[calculator] (risco: baixo — offline)
+- "quanto é <expressão>", "calcule <expressão>", "raiz quadrada de <número>"
+
+[timer] (risco: baixo — notifica por voz ao terminar)
+- Criar: "marcar timer de <N> segundos/minutos/horas", "marcar um timer ...",
+  "criar timer ...", "definir timer ...", "timer de ...",
+  "me avisa em ...", "me avisar em ...", "alarme de ...",
+  "modo foco", "iniciar modo foco", "iniciar pomodoro", "pomodoro" (25 min padrão)
+- Consultar / cancelar: "quanto tempo falta", "cancelar timer"
+
+[notes] (risco: baixo — salvas criptografadas no SQLCipher)
+- Salvar: "anotar que <texto>", "anota que <texto>", "anote que <texto>",
+  "nova nota <texto>", "salvar nota <texto>"
+- Ler/buscar: "o que eu anotei", "ler minhas notas", "minhas notas",
+  "minhas anotações", "notas sobre <tema>"
+
+--------------------------------------------------------------------------------
+10. E-MAIL E GOOGLE AGENDA / TAREFAS
+--------------------------------------------------------------------------------
+[open_email] (risco: baixo)
+- Abrir Gmail / caixa de entrada no navegador configurado:
+  "abrir email", "abre email", "abrir e-mail", "abre e-mail",
+  "abre o email", "abrir o email", "abre o e-mail", "abrir o e-mail",
+  "abrir gmail", "abre o gmail", "ver meus emails", "abrir caixa de entrada"
+
+[email_compose] (risco: baixo)
+- Redigir e-mail completo com Gemini e abrir rascunho no Gmail Web para revisão:
+  "escrever email", "escreva um email", "redigir email",
+  "escrever e-mail", "escreva um e-mail",
+  "escrever no gmail", "mandar mensagem no gmail", "compor email"
+
+[email_read] (risco: médio — pede confirmação; requer integração "email" ativa e OAuth)
+- Ler e buscar e-mails via Gmail/Outlook OAuth 2.0 (inclui remetente e assunto):
+  "quantos emails novos tenho", "quantos e-mails novos tenho",
+  "quais emails eu recebi", "quais e-mails eu recebi", "quais foram os emails que eu recebi",
+  "leia o assunto dos últimos emails", "leia o assunto dos últimos e-mails",
+  "email do github", "código do github no email",
+  "desconectar email", "desligar email"
+
+[email_send] (risco: alto — exige allow_send=true + confirmação + PIN)
+- Enviar e-mail direto via OAuth 2.0:
+  "enviar email", "enviar e-mail", "mandar email"
+
+[calendar] (risco: médio — pede confirmação; requer integração "calendar" ativa e OAuth)
+- Consultar compromissos de hoje, próximos eventos (com contagem de dias) e criar lembretes:
+  "minha agenda de hoje", "compromissos de hoje", "minha agenda",
+  "próximos compromissos", "próxima agenda",
+  "falta quantos dias <evento>", "quantos dias faltam <evento>",
+  "criar lembrete <título>", "me lembra de <título>", "me lembrar de <título>"
+
+--------------------------------------------------------------------------------
+11. VISÃO COMPUTACIONAL DE TELA (GEMINI VISION / COMPUTER USE)
+--------------------------------------------------------------------------------
+[screen_vision] (risco: seguro; loop visual com até 8 passos e proteção contra prompt injection)
+- "olhar a tela", "ver a tela", "o que tem na tela", "clicar na tela", "usar visão"
+
+--------------------------------------------------------------------------------
+12. DESENVOLVIMENTO, GIT, GITHUB E CLAUDE
+--------------------------------------------------------------------------------
+[gemini_cli] (risco: médio — pede confirmação; restrito à allowlist de projetos)
+- Delegar tarefa de código ao Gemini CLI:
+  "alterar projeto <instrução>", "rodar gemini no projeto <instrução>",
+  "editar código do projeto <instrução>"
+
+[github_repo] (risco: médio — pede confirmação obrigatória; usa gh CLI)
+- Criar e publicar repositório no GitHub:
+  "criar repositório no github", "publicar repositório no github", "novo repositório github"
+
+[git_push] (risco: alto — exige confirmação + PIN)
+- Fazer git add/commit/push em projeto permitido:
+  "mandar pro github", "enviar para o github", "fazer commit e push"
+
+[claude_assistant] (risco: baixo)
+- Abrir Claude na web:
+  "abrir claude", "abre o claude", "novo chat no claude", "novo projeto no claude"
+
+--------------------------------------------------------------------------------
+13. CELULAR, WHATSAPP, TELEGRAM, TIKTOK E PAINEL MOBILE
+--------------------------------------------------------------------------------
+[whatsapp_message] (risco: médio — pede confirmação antes de abrir)
+- Abrir WhatsApp com mensagem preenchida:
+  "mandar mensagem no whatsapp", "mande uma mensagem no whatsapp",
+  "enviar mensagem no whatsapp", "mandar mensagem", "mande uma mensagem"
+
+[phone_device] (risco: baixo — via KDE Connect CLI ou ADB)
+- "tocar meu celular", "achar meu celular", "fazer celular tocar",
+  "bateria do celular", "enviar link pro celular"
+
+[telegram_notify] (risco: médio — exige integração "telegram" ativa + token/chat_id)
+- Enviar mensagem para o celular pelo Telegram:
+  "avisar no celular", "mandar mensagem pro meu celular", "enviar para meu celular"
+- Obs.: pelo bot do Telegram também é possível enviar qualquer comando de texto
+  acima remotamente e confirmar ações/PIN pelo chat.
+
+[tiktok] (risco: médio — exige integração "tiktok" ativa e OAuth oficial)
+- Consultar perfil/vídeos próprios via API oficial do TikTok:
+  "meu perfil do tiktok", "meus vídeos do tiktok", "dados do tiktok",
+  "desconectar tiktok", "desligar tiktok"
+
+[Painel Mobile PWA (Wi-Fi local, porta 8788)]
+- Interface web mobile protegida por token (X-Mobile-Token) para enviar qualquer
+  comando por texto e aprovar confirmações ou PIN pelo celular na mesma rede.
+
+--------------------------------------------------------------------------------
+14. MEMÓRIA DE SESSÃO, HISTÓRICO E AUDITORIA
+--------------------------------------------------------------------------------
+[workspace_memory] (risco: baixo)
+- Reabrir abas e projetos recentes:
+  "abrir abas anteriores", "reabrir abas", "restaurar sessão",
+  "quais abas eu estava vendo", "o que eu estava mexendo",
+  "meus projetos", "abrir projeto <nome>", "abrir pasta <nome>"
+
+[recent_summary] (risco: baixo)
+- Resumo falado das últimas operações bem-sucedidas:
+  "últimas atualizações", "últimas atualizações de tudo",
+  "últimas atualizações de tudo que a gente fez",
+  "o que a gente fez", "resumo das operações", "resumo de tudo"
+
+[history_query] (risco: baixo)
+- Consultar ou exportar histórico criptografado:
+  "o que eu pedi hoje", "o que você executou ontem",
+  "o que você fez ontem", "exportar histórico"
+
+[history_wipe] (risco: alto — exige confirmação + PIN)
+- Apagar histórico do banco criptografado:
+  "apagar histórico", "limpar todo o histórico"
+
+--------------------------------------------------------------------------------
+15. COMANDOS COMPOSTOS (MULTI-ETAPA) E AÇÕES BLOQUEADAS
+--------------------------------------------------------------------------------
+[Comandos compostos]
+- O Gemini (até 4 ações seguidas) e o MultiStepRunner aceitam pedidos ligados por
+  vírgula, "e", "depois", "e depois" ou "então". Exemplos:
+  * "Abre o YouTube, procura lo-fi e coloca para tocar"
+  * "Abre o YouTube Music, pesquisa jazz e coloca para tocar"
+  * "Abre o bloco de notas e me diga as horas"
+
+[Ações permanentemente bloqueadas por segurança (guardrails)]
+- Execução arbitrária de shell/código pelo modelo (run_shell, bash, cmd, powershell, eval)
+- URLs inseguras (javascript:, file:, data:)
+- Fechar o próprio processo do Ônix, o terminal ativo ou a IDE
+- Comandos originados de texto externo não confiável (proteção contra Prompt Injection)
+
+--------------------------------------------------------------------------------
+16. SCRIPTS UTILITÁRIOS (TERMINAL / SETUP)
+--------------------------------------------------------------------------------
+- Instalar tudo (Windows): install.bat
+- Iniciar o Ônix: .\python\.venv\Scripts\python.exe .\python\main.py
+  (Flags: --doctor, --quick, --no-network, --no-mic, --no-brain, --no-models, --print-ram, --auto-exit N)
+- Diagnóstico do ambiente: .\python\.venv\Scripts\python.exe doctor.py
+- Cadastrar voz e PIN: .\python\.venv\Scripts\python.exe scripts\enroll_voice.py
+- Salvar segredos no cofre: .\python\.venv\Scripts\python.exe scripts\set_secret.py <alvo>
+  (Alvos: gemini, email, tiktok, telegram_token, telegram_chat_id, calendar, mobile_token, pin)
+- Conectar Gmail e Google Agenda/Tarefas (OAuth):
+  .\python\.venv\Scripts\python.exe scripts\google_oauth_login.py --service all --auto
+- Listar modelos Gemini disponíveis: .\python\.venv\Scripts\python.exe scripts\check_gemini_models.py
+- Medir consumo de RAM: powershell -ExecutionPolicy Bypass -File scripts\measure_ram.ps1
+================================================================================

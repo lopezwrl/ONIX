@@ -9,13 +9,14 @@ import { EncryptedDatabase } from "../src/db.js";
 import { EgressLogger } from "../src/egress_log.js";
 import { buildOAuthPkceRequest, sendEmailOAuth } from "../src/integrations/email_oauth.js";
 import { interpretWithGemini, resetGeminiModelCache } from "../src/integrations/gemini.js";
-import { buildCalendarOAuthUrl, createReminderTask, listTodayEvents } from "../src/integrations/google_calendar.js";
+import { buildCalendarOAuthUrl, createReminderTask, listTodayEvents, listUpcomingEvents } from "../src/integrations/google_calendar.js";
 import { interpretWithLocalLLM } from "../src/integrations/local_llm.js";
 import { MobilePwaServer } from "../src/integrations/mobile_pwa.js";
 import { controlPairedPhone } from "../src/integrations/phone_link.js";
 import { TelegramBotBridge } from "../src/integrations/telegram_bot.js";
 import { fetchTikTokAccountSummary } from "../src/integrations/tiktok_api.js";
 import { loadPlugins } from "../src/plugins_loader.js";
+import { resetBriefingCache } from "../src/briefing.js";
 import { CommandRouter, PENDING_REQUEST_TTL_MS } from "../src/router.js";
 import { validateStructuredAction } from "../src/schema.js";
 import { SecurityGuard } from "../src/security.js";
@@ -1203,9 +1204,669 @@ test("Etapa 3/4: WhatsApp, GitHub repo confirmation, Claude, and project_create"
     const projRes = await projPlugin.execute({ name: "app-teste", baseDir: dir }, { dryRun: false, config: {} });
     assert.equal(projRes.status, "ok");
     assert.equal(fs.existsSync(path.join(dir, "app-teste", "README.md")), true);
+
+    // 5. brightness, desktop_file, email_compose, and pc_health
+    const brightPlugin = pluginRegistry.get("brightness");
+    const bRes = await brightPlugin.execute({ action: "down" }, { dryRun: true, transcript: "abaixar brilho" });
+    assert.equal(bRes.status, "ok");
+    assert.match(bRes.reply, /Brilho diminuído/);
+
+    const deskPlugin = pluginRegistry.get("desktop_file");
+    const dRes = await deskPlugin.execute(
+      { filename: "resumo_abnt", content: "Resumo completo sobre IA." },
+      { dryRun: false, desktopDir: dir }
+    );
+    assert.equal(dRes.status, "ok");
+    assert.equal(fs.existsSync(path.join(dir, "resumo_abnt.txt")), true);
+
+    const emailPlugin = pluginRegistry.get("email_compose");
+    const eRes = await emailPlugin.execute(
+      { to: "equipe@exemplo.com", subject: "Reunião Semanal", body: "Prezados, segue a pauta." },
+      { dryRun: true }
+    );
+    assert.equal(eRes.status, "ok");
+    assert.match(eRes.url, /mail\.google\.com/);
+    assert.match(eRes.url, /Reuni%C3%A3o/);
+
+    // 6. Video presentation mode ("estou gravando" / "se apresente")
+    const idPlugin = pluginRegistry.get("identity");
+    const presRes = await idPlugin.execute(
+      {},
+      { config: CONFIG, transcript: "estou gravando" }
+    );
+    assert.equal(presRes.status, "ok");
+    assert.match(presRes.reply, /Jarvis/i);
+    assert.match(presRes.reply, /escutar alguma música/i);
   } finally {
     if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevKey;
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Etapa 7: DB maxRows+WAL compact, EgressLogger trim, CPU pc_health, upcoming calendar, and dynamic briefing", async () => {
+  const dir = makeTempDir("jarvis_upgrade");
+  const db = new EncryptedDatabase(path.join(dir, "brain.db"), "secret-passphrase-123");
+  const egress = new EgressLogger(path.join(dir, "egress.jsonl"), { maxBytes: 500 });
+  const security = new SecurityGuard({ lockDurationMs: 60000 });
+  const pluginRegistry = await loadPlugins(path.resolve(__dirname, "..", "plugins"));
+
+  try {
+    // 1. DB maxRows + compact + cascade
+    for (let i = 0; i < 8; i += 1) {
+      const cid = db.logHeardCommand({ transcript: `cmd ${i}`, confidence: 0.9, speakerVerified: true, speakerScore: 0.9 });
+      db.logExecutedAction({ commandId: cid, actionName: "clock", riskLevel: "low", status: "ok", resultText: "ok" });
+    }
+    const deleted = db.purgeOlderThan(30, 3);
+    assert.ok(deleted >= 5);
+    assert.equal(db.getRecentHistory(20).length, 3);
+
+    // 2. EgressLogger size cap trimming
+    for (let i = 0; i < 10; i += 1) {
+      egress.log({ destination: "https://example.com", category: "test", summary: `item-${i}` });
+    }
+    assert.ok(fs.statSync(egress.logPath).size <= 600);
+
+    // 3. pc_health includes CPU %
+    const pcHealth = pluginRegistry.get("pc_health");
+    const hpRes = await pcHealth.execute({}, { dryRun: true, transcript: "como esta a cpu", execFileFn: async () => ({ stdout: "" }) });
+    assert.equal(hpRes.status, "ok");
+    assert.match(hpRes.reply, /Processador em \d+ por cento/);
+
+    // 4. listUpcomingEvents calculates days remaining ("faltam X dias")
+    const baseNow = new Date("2026-12-14T10:00:00");
+    const upRes = await listUpcomingEvents({
+      daysAhead: 30,
+      query: "Dentista",
+      accessToken: "cal-tok",
+      egressLogger: egress,
+      now: baseNow,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          items: [
+            { summary: "Reunião GitHub", start: { dateTime: "2026-12-15T09:00:00" } },
+            { summary: "Consulta Dentista", start: { dateTime: "2026-12-18T14:00:00" } },
+          ],
+        }),
+      }),
+    });
+    assert.equal(upRes.status, "ok");
+    assert.match(upRes.reply, /faltam 4 dias/i);
+
+    // 5. Dynamic wake_greeting varies across consecutive wakes and recognizes developer
+    const router = new CommandRouter({
+      config: { profile: { assistant_name: "Ônix", owner_name: "Loreny" }, integrations: { gemini: { enabled: false } } },
+      rootDir: dir,
+      db,
+      security,
+      pluginRegistry,
+      egressLogger: egress,
+      dryRun: false,
+    });
+    const g1 = await router.handleMessage({ id: "g1", type: "wake_greeting", isFirstWake: true });
+    const g2 = await router.handleMessage({ id: "g2", type: "wake_greeting", isFirstWake: false });
+    const g3 = await router.handleMessage({ id: "g3", type: "wake_greeting", isFirstWake: false });
+    assert.equal(g1.status, "ok");
+    assert.equal(g1.isGreeting, true);
+    assert.match(g1.reply, /Loreny|senhora|desenvolvedora/i);
+    assert.doesNotMatch(g1.reply, /RAM|São Paulo/i);
+    assert.notEqual(g1.reply, g2.reply);
+    assert.notEqual(g2.reply, g3.reply);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Etapa 8: real explanation beats placeholder intro, Piauí default location, and daily tasks+emails briefing", async () => {
+  const dir = makeTempDir("etapa8_ux");
+  const db = new EncryptedDatabase(path.join(dir, "brain.db"), "secret-passphrase-123");
+  const egress = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const security = new SecurityGuard({ lockDurationMs: 60000 });
+  const pluginRegistry = await loadPlugins(path.resolve(__dirname, "..", "plugins"));
+  const prevEmailToken = process.env.EMAIL_OAUTH_TOKEN;
+  const prevCalToken = process.env.GOOGLE_CALENDAR_OAUTH_TOKEN;
+  resetBriefingCache();
+
+  try {
+    const router = new CommandRouter({
+      config: {
+        profile: { assistant_name: "Ônix", owner_name: "Loreny", city: "auto", state: "Piauí", fallback_city: "Teresina" },
+        integrations: { gemini: { enabled: false }, email: { enabled: true, provider: "gmail" }, calendar: { enabled: true } },
+      },
+      rootDir: dir,
+      db,
+      security,
+      pluginRegistry,
+      egressLogger: egress,
+      dryRun: false,
+    });
+
+    // 1. Explanation beats placeholder wrapper "Aqui está a explicação sobre a geometria, senhora."
+    const cmdGeo = db.logHeardCommand({ transcript: "me explica o que é geometria", confidence: 0.95, speakerVerified: true, speakerScore: 1 });
+    const ansRes = await router._dispatchPlugin({
+      id: "geo",
+      commandId: cmdGeo,
+      plugin: pluginRegistry.get("answer"),
+      args: { text: "Geometria é o ramo da matemática que estuda formas, medidas, ângulos e posições no espaço." },
+      matchedPhrase: "",
+      rawTranscript: "me explica o que é geometria",
+      suggestedReply: "Aqui está a explicação sobre a geometria, senhora.",
+    });
+    assert.match(ansRes.reply, /ramo da matemática/i);
+    assert.doesNotMatch(ansRes.reply, /^Aqui está a explicação/i);
+
+    // 2. Weather defaults to IP/Piauí (Teresina), never São Paulo
+    let geocodedCity = "";
+    router.fetchFn = async (url) => {
+      if (url.includes("ipwho.is")) {
+        return { ok: true, json: async () => ({ success: true, city: "Teresina", region: "Piauí" }) };
+      }
+      if (url.includes("geocoding-api")) {
+        geocodedCity = decodeURIComponent(url.match(/name=([^&]+)/)?.[1] || "");
+        return { ok: true, json: async () => ({ results: [{ name: geocodedCity, latitude: -5.09, longitude: -42.8 }] }) };
+      }
+      return { ok: true, json: async () => ({ current: { temperature_2m: 32, weather_code: 0 } }) };
+    };
+    const wxPi = await router.handleMessage({ id: "wx-pi", type: "command", text: "como está o clima hoje", speakerVerified: true });
+    assert.equal(wxPi.status, "ok");
+    assert.equal(geocodedCity, "Teresina");
+    assert.match(wxPi.reply, /Teresina.*32 graus/);
+
+    // 3. "oi ônix, o que temos para hoje" summarizes notes + Google tasks/agenda + Gmail without RAM% dump
+    db.addNote("Entregar revisão do projeto Ônix");
+    process.env.EMAIL_OAUTH_TOKEN = "mail-tok";
+    process.env.GOOGLE_CALENDAR_OAUTH_TOKEN = "cal-tok";
+    router.fetchFn = async (url) => {
+      if (url.includes("calendar/v3")) {
+        return { ok: true, json: async () => ({ items: [{ summary: "Reunião de sprint" }] }) };
+      }
+      if (url.includes("tasks.googleapis.com")) {
+        return { ok: true, json: async () => ({ items: [{ title: "Testar Gmail no Ônix" }] }) };
+      }
+      if (url.includes("gmail.googleapis.com") && url.includes("messages?")) {
+        return { ok: true, json: async () => ({ messages: [{ id: "m1" }] }) };
+      }
+      if (url.includes("gmail.googleapis.com") && url.includes("/messages/m1")) {
+        return {
+          ok: true,
+          json: async () => ({
+            payload: {
+              headers: [
+                { name: "Subject", value: "Relatório pronto" },
+                { name: "From", value: "Equipe <equipe@exemplo.com>" },
+              ],
+            },
+            snippet: "Tudo aprovado",
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const dayRes = await router.handleMessage({
+      id: "day-1",
+      type: "command",
+      text: "oi ônix, o que temos para hoje?",
+      speakerVerified: true,
+    });
+    assert.equal(dayRes.status, "ok");
+    assert.match(dayRes.reply, /Reunião de sprint/);
+    assert.match(dayRes.reply, /Testar Gmail no Ônix/);
+    assert.match(dayRes.reply, /Entregar revisão do projeto Ônix/);
+    assert.match(dayRes.reply, /Relatório pronto/);
+    assert.doesNotMatch(dayRes.reply, /RAM|São Paulo/i);
+
+    // 4. Pomodoro focus timer, open_email Gmail URL, and quick_tools dryRun
+    const dryRouter = new CommandRouter({
+      config: { integrations: { gemini: { enabled: false }, email: { provider: "gmail" } } },
+      rootDir: dir,
+      db,
+      security,
+      pluginRegistry,
+      egressLogger: egress,
+      dryRun: true,
+    });
+    const foco = await dryRouter.handleMessage({ id: "t-foco", type: "command", text: "modo foco", speakerVerified: true });
+    assert.match(foco.reply, /25 minutos/i);
+    const gmailOpen = await dryRouter.handleMessage({ id: "g-open", type: "command", text: "abrir gmail", speakerVerified: true });
+    assert.match(gmailOpen.reply, /mail\.google\.com/);
+    const qt = await dryRouter.handleMessage({ id: "q-lock", type: "command", text: "bloquear tela", speakerVerified: true });
+    assert.match(qt.reply, /lock_screen/);
+
+    // 5. Promo/coupon/emoji filtering picks real important emails over ads
+    const { fetchUnreadSummary } = await import("../src/integrations/email_oauth.js");
+    const filteredMail = await fetchUnreadSummary({
+      provider: "gmail",
+      accessToken: "tok",
+      maxSubjects: 5,
+      egressLogger: egress,
+      fetchFn: async (url) => {
+        if (url.includes("messages?")) {
+          return { ok: true, json: async () => ({ messages: [{ id: "promo1" }, { id: "imp1" }] }) };
+        }
+        if (url.includes("promo1")) {
+          return {
+            ok: true,
+            json: async () => ({
+              labelIds: ["UNREAD"],
+              payload: { headers: [{ name: "Subject", value: "Use o cupom BEMVINDO15 👀" }, { name: "From", value: "SHEIN" }] },
+              snippet: "Desconto imperdível",
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            labelIds: ["UNREAD", "IMPORTANT"],
+            payload: { headers: [{ name: "Subject", value: "Reserva de Hotel Confirmada" }, { name: "From", value: "Booking <noreply@booking.com>" }] },
+            snippet: "Check-in amanhã às 14h",
+          }),
+        };
+      },
+    });
+    assert.equal(filteredMail.status, "ok");
+    assert.deepEqual(filteredMail.subjects, ["Reserva de Hotel Confirmada"]);
+    assert.deepEqual(filteredMail.senders, ["Booking"]);
+
+    // 6. "reserva de hotel" triggers broad Gmail search (hotel OR reserva OR hospedagem) including read emails
+    const emailPlugin = pluginRegistry.get("email_read");
+    let capturedQuery = "";
+    const hotelRes = await emailPlugin.execute(
+      { mode: "search", query: "reserva de hotel" },
+      {
+        config: { integrations: { email: { provider: "gmail" } } },
+        transcript: "tem alguma reserva de hotel",
+        isIntegrationEnabled: () => true,
+        egressLogger: egress,
+        fetchFn: async (url) => {
+          if (url.includes("messages?")) {
+            capturedQuery = decodeURIComponent(url.match(/q=([^&]+)/)?.[1] || "");
+            return { ok: true, json: async () => ({ messages: [{ id: "h1" }] }) };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              labelIds: ["IMPORTANT"],
+              payload: { headers: [{ name: "Subject", value: "Confirmação Booking" }, { name: "From", value: "Booking.com" }] },
+              snippet: "Check-in 20/12 em Teresina",
+            }),
+          };
+        },
+      }
+    );
+    assert.equal(capturedQuery, "hotel OR reserva OR hospedagem");
+    assert.match(hotelRes.reply, /Booking\.com.*Confirmação Booking.*Check-in 20\/12/i);
+
+    // 7. Session trust after first medium confirmation (calendar) + creating real Calendar event on sábado
+    const { stripWakePrefix } = await import("../src/plugins_loader.js");
+    assert.equal(stripWakePrefix("ônibus marcar na agenda"), "marcar na agenda");
+
+    const postedEvents = [];
+    const sessionRouter = new CommandRouter({
+      config: { integrations: { gemini: { enabled: false }, calendar: { enabled: true } } },
+      rootDir: dir,
+      db,
+      security,
+      pluginRegistry,
+      egressLogger: egress,
+      dryRun: false,
+      fetchFn: async (url, opts) => {
+        if (url.includes("calendar/v3/calendars/primary/events") && opts?.method === "POST") {
+          postedEvents.push(JSON.parse(opts.body));
+          return { ok: true, json: async () => ({ id: "ev-1" }) };
+        }
+        return { ok: true, json: async () => ({ items: postedEvents }) };
+      },
+    });
+    const firstCal = await sessionRouter.handleMessage({
+      id: "c-ask1",
+      type: "command",
+      text: "marcar um compromisso para sábado dentista",
+      speakerVerified: true,
+    });
+    assert.equal(firstCal.status, "needs_confirmation");
+    const confirmedCal = await sessionRouter.handleMessage({
+      id: "c-conf1",
+      type: "confirm",
+      requestId: firstCal.requestId,
+      confirmed: true,
+    });
+    assert.equal(confirmedCal.status, "ok");
+    assert.equal(postedEvents.length, 1);
+    assert.match(confirmedCal.reply, /sábado/i);
+
+    // Second calendar call in same session runs without asking permission again
+    const secondCal = await sessionRouter.handleMessage({
+      id: "c-ask2",
+      type: "command",
+      text: "próximos compromissos",
+      speakerVerified: true,
+    });
+    assert.equal(secondCal.status, "ok");
+
+    // General "Ônix, confira meus compromissos, por favor" must list all upcoming events without filtering by the whole sentence
+    const calPlugin = pluginRegistry.get("calendar");
+    const listAllRes = await calPlugin.execute(
+      { mode: "upcoming" },
+      {
+        transcript: "onix confira meus compromissos por favor",
+        rawTranscript: "Ônix, confira meus compromissos, por favor",
+        isIntegrationEnabled: () => true,
+        egressLogger: egress,
+        fetchFn: async () => ({
+          ok: true,
+          json: async () => ({
+            items: [{ summary: "Dentista", start: { dateTime: new Date(Date.now() + 86400000).toISOString() } }],
+          }),
+        }),
+      }
+    );
+    assert.equal(listAllRes.status, "ok");
+    assert.match(listAllRes.reply, /Dentista/);
+  } finally {
+    if (prevEmailToken === undefined) delete process.env.EMAIL_OAUTH_TOKEN;
+    else process.env.EMAIL_OAUTH_TOKEN = prevEmailToken;
+    if (prevCalToken === undefined) delete process.env.GOOGLE_CALENDAR_OAUTH_TOKEN;
+    else process.env.GOOGLE_CALENDAR_OAUTH_TOKEN = prevCalToken;
+    resetBriefingCache();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Etapa 9: calendar remembers scheduled events across late-night UTC boundary, sends email confirmation, and email intelligence classifies spam/ads/news", async () => {
+  const dir = makeTempDir("etapa9");
+  const db = new EncryptedDatabase(path.join(dir, "etapa9.db"), "chave-etapa9-1234567890");
+  const egress = new EgressLogger(path.join(dir, "egress.jsonl"));
+  const pluginRegistry = await loadPlugins(path.resolve(__dirname, "..", "plugins"));
+  const prevEmailToken = process.env.EMAIL_OAUTH_TOKEN;
+  const prevCalToken = process.env.GOOGLE_CALENDAR_OAUTH_TOKEN;
+
+  try {
+    process.env.EMAIL_OAUTH_TOKEN = "mail-tok";
+    process.env.GOOGLE_CALENDAR_OAUTH_TOKEN = "cal-tok";
+
+    // 1. Create event "hotel" with reminders + email notification + DB memory
+    const calPlugin = pluginRegistry.get("calendar");
+    let capturedCalendarBody = null;
+    let capturedSentEmail = false;
+    let capturedTimeMin = "";
+
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes("calendar/v3/calendars/primary/events") && opts.method === "POST") {
+        capturedCalendarBody = JSON.parse(opts.body);
+        assert.match(url, /sendUpdates=all/);
+        return {
+          ok: true,
+          json: async () => ({
+            id: "evt-hotel-1",
+            summary: capturedCalendarBody.summary,
+            start: capturedCalendarBody.start,
+            end: capturedCalendarBody.end,
+            organizer: { email: "loreny@example.com" },
+          }),
+        };
+      }
+      if (url.includes("gmail/v1/users/me/messages/send")) {
+        capturedSentEmail = true;
+        return { ok: true, json: async () => ({ id: "sent-1" }) };
+      }
+      if (url.includes("calendar/v3/calendars/primary/events")) {
+        capturedTimeMin = new URL(url).searchParams.get("timeMin") || "";
+        // Simulate Google Calendar returning empty (e.g. propagation delay) -> local DB memory still finds it!
+        return { ok: true, json: async () => ({ items: [] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const createRes = await calPlugin.execute(
+      { mode: "create", title: "", dateText: "" },
+      {
+        db,
+        transcript: "onix marca um compromisso com o nome hotel",
+        rawTranscript: "Ônix, marca um compromisso com o nome hotel",
+        isIntegrationEnabled: () => true,
+        egressLogger: egress,
+        fetchFn: mockFetch,
+      }
+    );
+    assert.equal(createRes.status, "ok");
+    assert.equal(capturedCalendarBody.summary, "hotel");
+    assert.equal(capturedCalendarBody.reminders.useDefault, false);
+    assert.equal(capturedCalendarBody.reminders.overrides[0].method, "email");
+    assert.equal(capturedSentEmail, true);
+    assert.match(createRes.reply, /hotel/i);
+    assert.match(createRes.reply, /e-mail/i);
+
+    // Verify DB remembers it
+    const saved = db.listScheduledEvents("hotel");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].summary, "hotel");
+
+    // Verify late-night UTC boundary: timeMin uses start of local day, and local memory finds "hotel"
+    const queryRes = await calPlugin.execute(
+      { mode: "upcoming" },
+      {
+        db,
+        transcript: "tem algum compromisso com o nome hotel na minha agenda",
+        rawTranscript: "Tem algum compromisso com o nome hotel na minha agenda?",
+        isIntegrationEnabled: () => true,
+        egressLogger: egress,
+        fetchFn: mockFetch,
+      }
+    );
+    assert.equal(queryRes.status, "ok");
+    assert.match(queryRes.reply, /hotel/i);
+    assert.ok(capturedTimeMin.length > 0);
+
+    // 2. Email Intelligence: spam vs ads vs important vs user-interest news
+    const { classifyEmails } = await import("../src/email_intelligence.js");
+    db.addEmailPreference("interest", "inteligência artificial");
+    const prefs = db.getEmailPreferences();
+    const triage = classifyEmails(
+      [
+        { sender: "Sorteio Pix", subject: "Pix premiado! Clique aqui urgente", snippet: "Ganhe dinheiro agora", labels: ["UNREAD"] },
+        { sender: "Loja X", subject: "Cupom 50% OFF só hoje!", snippet: "Frete grátis e liquidação", labels: ["UNREAD", "CATEGORY_PROMOTIONS"], listUnsubscribe: "<mailto:unsub@lojax.com>" },
+        { sender: "Tech Digest", subject: "Novidades de Inteligência Artificial desta semana", snippet: "Resumo diário de IA", labels: ["UNREAD"], listUnsubscribe: "<mailto:unsub@tech.com>" },
+        { sender: "GitHub", subject: "Seu código de verificação 2FA", snippet: "Use 123456 para entrar", labels: ["UNREAD", "IMPORTANT"] },
+      ],
+      prefs
+    );
+    assert.equal(triage.stats.spamCount, 1);
+    assert.equal(triage.stats.adsCount, 1);
+    assert.equal(triage.stats.newsCount, 1);
+    assert.equal(triage.stats.importantCount, 1);
+    assert.equal(triage.importantAndNews.length, 2);
+    assert.equal(triage.importantAndNews[0].sender, "GitHub");
+    assert.equal(triage.importantAndNews[1].sender, "Tech Digest");
+
+    // 3. email_read plugin set_interest & spam_ads modes
+    const emailPlugin = pluginRegistry.get("email_read");
+    const interestRes = await emailPlugin.execute(
+      { mode: "set_interest", topic: "robótica" },
+      { db, transcript: "", isIntegrationEnabled: () => true }
+    );
+    assert.equal(interestRes.status, "ok");
+    assert.ok(db.getEmailPreferences().interests.includes("robótica"));
+
+    // 4. voice_style & answer slow pacing controlActions
+    const voiceStylePlugin = pluginRegistry.get("voice_style");
+    const slowRes = await voiceStylePlugin.execute({}, { transcript: "onix fale mais pausadamente" });
+    assert.equal(slowRes.status, "ok");
+    assert.equal(slowRes.controlAction, "tts_speed_slow");
+
+    const normRes = await voiceStylePlugin.execute({ mode: "normal" }, { transcript: "fale normal" });
+    assert.equal(normRes.controlAction, "tts_speed_normal");
+
+    const answerPlugin = pluginRegistry.get("answer");
+    const pacedAns = await answerPlugin.execute({ text: "1... 2... 3...", pacing: "slow" });
+    assert.equal(pacedAns.controlAction, "tts_pace_once_slow");
+
+    // 5. pc_inspect (battery, disk, folders, apps), open_app aliases, and close_app
+    const inspectPlugin = pluginRegistry.get("pc_inspect");
+    const batRes = await inspectPlugin.execute(
+      { mode: "battery" },
+      {
+        transcript: "quanto de bateria eu ainda tenho",
+        execFileFn: async () => ({
+          stdout: JSON.stringify({ EstimatedChargeRemaining: 62, EstimatedRunTime: 135, BatteryStatus: 1 }),
+        }),
+      }
+    );
+    assert.equal(batRes.status, "ok");
+    assert.match(batRes.reply, /62 por cento/);
+    assert.match(batRes.reply, /2 horas e 15 minutos/);
+
+    const appsRes = await inspectPlugin.execute(
+      { mode: "apps" },
+      {
+        transcript: "quantos programas instalados",
+        systemProfile: { installedApps: { word: "winword", brave: "brave", excel: "excel" } },
+      }
+    );
+    assert.equal(appsRes.status, "ok");
+    assert.equal(appsRes.count, 3);
+    assert.match(appsRes.reply, /3 atalhos/);
+
+    const openAppPlugin = pluginRegistry.get("open_app");
+    const openWord = await openAppPlugin.execute(
+      { app: "word" },
+      { dryRun: true, transcript: "abrir word", config: { security: { allowlisted_apps: {} } }, systemProfile: { installedApps: {} }, platform: "win32" }
+    );
+    assert.equal(openWord.status, "ok");
+    assert.match(openWord.reply, /winword/i);
+
+    const closeAppPlugin = pluginRegistry.get("close_app");
+    const closeWord = await closeAppPlugin.execute(
+      { app: "word" },
+      { dryRun: true, transcript: "fechar word", platform: "win32" }
+    );
+    assert.equal(closeWord.status, "ok");
+    assert.match(closeWord.reply, /WINWORD/);
+
+    // 6. Phase 1 emotional intelligence, daily persona, companion memories & Wikipedia plugin
+    const { analyzeUserMood, getDailyPersonaProfile } = await import("../src/emotion_persona.js");
+    const tiredMood = analyzeUserMood("Ônix, estou muito cansada hoje");
+    assert.equal(tiredMood.mood, "tired");
+    assert.equal(tiredMood.suggestedPacing, "slow");
+    const happyMood = analyzeUserMood("Deu certo o projeto, estou muito feliz!");
+    assert.equal(happyMood.mood, "happy");
+    const persona = getDailyPersonaProfile(new Date("2026-12-14T23:00:00"));
+    assert.match(persona.summary, /segunda-feira/);
+
+    db.addCompanionMemory("tired", "Teve um dia longo no trabalho");
+    assert.equal(db.listCompanionMemories(2).length, 1);
+
+    const compPlugin = pluginRegistry.get("companion_knowledge");
+    const curRes = await compPlugin.execute({ mode: "curiosity" }, { transcript: "me conta uma curiosidade" });
+    assert.equal(curRes.status, "ok");
+    assert.match(curRes.reply, /Curiosidade do dia:/);
+    const wikiRes = await compPlugin.execute(
+      { mode: "wikipedia", topic: "Teresina" },
+      {
+        transcript: "pesquisa na wikipedia sobre Teresina",
+        egressLogger: egress,
+        fetchFn: async () => ({
+          ok: true,
+          json: async () => ({ extract: "Teresina é a capital do Piauí. Foi fundada em 1852." }),
+        }),
+      }
+    );
+    assert.equal(wikiRes.status, "ok");
+    assert.match(wikiRes.reply, /capital do Piauí/);
+
+    // 7. Study mode (add/review/done), voice prosody fusion, routine predictor, repo_context & parallel workflow runner
+    const studyAdd = await compPlugin.execute(
+      { mode: "study_add", topic: "Estruturas de Dados", notes: "Árvores e Grafos" },
+      { db, transcript: "quero estudar estruturas de dados" }
+    );
+    assert.equal(studyAdd.status, "ok");
+    const studyRev = await compPlugin.execute({ mode: "study_review" }, { db, transcript: "o que eu tenho para estudar" });
+    assert.match(studyRev.reply, /Estruturas de Dados/);
+    const studyDone = await compPlugin.execute({ mode: "study_done", studyId: studyAdd.studyId }, { db, transcript: "" });
+    assert.equal(studyDone.status, "ok");
+
+    const prosodyMood = analyzeUserMood("oi onix", { rms: 0.02, wordsPerSec: 1.0, zcr: 0.05 });
+    assert.equal(prosodyMood.mood, "tired");
+
+    // Seed 2 distinct past local days at current hour for routine prediction
+    const now = new Date();
+    const fmtLocalYmd = (dt) =>
+      `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    const hh = String(now.getHours()).padStart(2, "0");
+    const d1 = `${fmtLocalYmd(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))} ${hh}:10:00`;
+    const d2 = `${fmtLocalYmd(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2))} ${hh}:20:00`;
+    db.db.prepare(`INSERT INTO executed_actions (action_name, risk_level, args_json, status, created_at) VALUES (?, 'medium', '{}', 'ok', ?)`).run("calendar", d1);
+    db.db.prepare(`INSERT INTO executed_actions (action_name, risk_level, args_json, status, created_at) VALUES (?, 'medium', '{}', 'ok', ?)`).run("calendar", d2);
+
+    const { predictUpcomingRoutines } = await import("../src/routine_predictor.js");
+    const predicted = predictUpcomingRoutines(db, now);
+    assert.ok(predicted.some((p) => p.actionName === "calendar"));
+
+    const repoPlugin = pluginRegistry.get("repo_context");
+    const repoRes = await repoPlugin.execute(
+      { query: "calendar" },
+      { rootDir: path.resolve(__dirname, "..", ".."), transcript: "onde fica calendar no codigo" }
+    );
+    assert.equal(repoRes.status, "ok");
+    assert.match(repoRes.reply, /calendar/i);
+
+    const { runMultiActionWorkflow } = await import("../src/workflow_runner.js");
+    const order = [];
+    const wfRes = await runMultiActionWorkflow(
+      [
+        { plugin: { risk: "low" }, action: { args: { id: 1 } } },
+        { plugin: { risk: "low" }, action: { args: { id: 2 } } },
+      ],
+      {
+        executeLowRiskStep: async (step) => {
+          order.push(step.action.args.id);
+          return { reply: `ok-${step.action.args.id}` };
+        },
+        dispatchRiskyStep: async () => ({ status: "needs_confirmation" }),
+      }
+    );
+    assert.equal(wfRes.haltedForConfirmation, false);
+    assert.deepEqual(wfRes.replies, ["ok-1", "ok-2"]);
+    assert.deepEqual(order, [1, 2]);
+
+    // 8. Windows media_control (keybd_event) & quick_utilities (currency + clipboard)
+    const mediaPlugin = pluginRegistry.get("media_control");
+    let capturedPs = "";
+    const pauseRes = await mediaPlugin.execute(
+      {},
+      {
+        transcript: "onix parar a musica",
+        platform: "win32",
+        execFileFn: async (_cmd, args) => {
+          capturedPs = String(args?.[4] || "");
+          return { stdout: "" };
+        },
+      }
+    );
+    assert.equal(pauseRes.status, "ok");
+    assert.equal(pauseRes.controlAction, "media_paused");
+    assert.match(capturedPs, /0xB3/);
+
+    const utilPlugin = pluginRegistry.get("quick_utilities");
+    const currRes = await utilPlugin.execute(
+      { mode: "currency", amount: 10, fromCurrency: "USD", toCurrency: "BRL" },
+      {
+        transcript: "quanto esta 10 dolares",
+        egressLogger: egress,
+        fetchFn: async () => ({ ok: true, json: async () => ({ rates: { BRL: 58.4 } }) }),
+      }
+    );
+    assert.equal(currRes.status, "ok");
+    assert.match(currRes.reply, /58,40 BRL/);
+  } finally {
+    if (prevEmailToken === undefined) delete process.env.EMAIL_OAUTH_TOKEN;
+    else process.env.EMAIL_OAUTH_TOKEN = prevEmailToken;
+    if (prevCalToken === undefined) delete process.env.GOOGLE_CALENDAR_OAUTH_TOKEN;
+    else process.env.GOOGLE_CALENDAR_OAUTH_TOKEN = prevCalToken;
+    resetBriefingCache();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

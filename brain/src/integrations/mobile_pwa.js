@@ -122,7 +122,30 @@ export class MobilePwaServer {
       throw new Error("MOBILE_PWA_TOKEN ausente ou muito curto.");
     }
     this._server = http.createServer((req, res) => this._handleHttp(req, res));
-    await new Promise((resolve) => this._server.listen(this.port, this.host, resolve));
+    const tryListen = (targetPort) =>
+      new Promise((resolve, reject) => {
+        const onErr = (err) => {
+          this._server?.off("listening", onOk);
+          reject(err);
+        };
+        const onOk = () => {
+          this._server?.off("error", onErr);
+          resolve();
+        };
+        this._server.once("error", onErr);
+        this._server.once("listening", onOk);
+        this._server.listen(targetPort, this.host);
+      });
+
+    try {
+      await tryListen(this.port);
+    } catch (err) {
+      if (err?.code === "EADDRINUSE" && this.port !== 0) {
+        await tryListen(0);
+      } else {
+        throw err;
+      }
+    }
     this.port = this._server.address().port;
     return { host: this.host, port: this.port, lanIps: getLanAddresses() };
   }

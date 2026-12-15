@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import collections
+import ctypes
 import logging
 import queue
+import sys
 import threading
 import time
 import wave
 from collections.abc import Callable
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,7 @@ from python.bridge.ws_client import BrainClient
 from python.os_layer import get_os_adapter
 from python.security.guardrails import EmergencyStopController
 from python.security.vault import SecretVault
+from python.stt.gemini_stt import GeminiSTTEngine
 from python.stt.vosk_engine import VoskEngine, normalize_pt
 from python.stt.whisper_engine import WhisperEngine
 from python.ui.states import OrbState
@@ -77,6 +81,53 @@ def build_empathetic_checkin(owner_name: str = "Loreny", idx: int = 0) -> str:
     return phrases[idx % len(phrases)]
 
 
+def _extract_voice_prosody(audio: np.ndarray, text: str, sample_rate: int = 16000) -> dict[str, float]:
+    """Compute lightweight acoustic prosody cues (energy, zero-crossing rate, speech rate)."""
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return {}
+    rms = float(np.sqrt(np.mean(np.square(arr))))
+    peak = float(np.max(np.abs(arr)))
+    zcr = float(np.mean(np.abs(np.diff(np.signbit(arr).astype(np.float32))))) if arr.size > 1 else 0.0
+    dur = float(arr.size) / max(1, int(sample_rate))
+    words = len(str(text or "").split())
+    wps = float(words) / max(0.35, dur)
+    return {
+        "rms": round(rms, 4),
+        "peak": round(peak, 4),
+        "zcr": round(zcr, 4),
+        "durationSec": round(dur, 2),
+        "wordsPerSec": round(wps, 2),
+    }
+
+
+def _get_available_ram_mb() -> float | None:
+    """Return available system RAM in MB on Windows, or None elsewhere."""
+    if sys.platform != "win32":
+        return None
+    try:
+        class _MEMSTAT(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("sullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        stat = _MEMSTAT()
+        stat.dwLength = ctypes.sizeof(_MEMSTAT)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return stat.ullAvailPhys / 1048576.0
+    except Exception:
+        return None
+    return None
+
+
 def play_listening_chime(sample_rate: int = 22050) -> None:
     """Play a loud, clear harmonic two-tone 'plim' confirming listening started."""
     try:
@@ -112,13 +163,16 @@ class VoicePipeline:
         request_pin: Callable[[str, str | None], tuple[bool, str, str]],
         on_quit_app: Callable[[], None] | None = None,
         whisper_engine: WhisperEngine | None = None,
+        gemini_stt: GeminiSTTEngine | None = None,
         gemini_live: GeminiLiveAssistant | None = None,
         emergency_controller: EmergencyStopController | None = None,
+        on_chat_message: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config = config
         self.mic_monitor = mic_monitor
         self.vosk = vosk_engine
         self.whisper = whisper_engine
+        self.gemini_stt = gemini_stt
         self.verifier = speaker_verifier
         self.tts = tts
         self.brain = brain_client
@@ -129,18 +183,23 @@ class VoicePipeline:
         self.request_pin = request_pin
         self.on_quit_app = on_quit_app
         self.emergency_controller = emergency_controller
+        self.on_chat_message = on_chat_message
 
         stt_cfg = config.get("stt", {})
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
-        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 0.8))
+        self.silence_end_sec = float(stt_cfg.get("silence_end_sec", 1.45))
         self.max_utterance_sec = float(stt_cfg.get("max_utterance_sec", 30.0))
-        self.preroll_ms = int(stt_cfg.get("preroll_ms", 300))
+        self.preroll_ms = int(stt_cfg.get("preroll_ms", 450))
         self.conversation_window_sec = float(stt_cfg.get("conversation_window_sec", 30.0))
-        self.tts_mute_cooldown_sec = float(stt_cfg.get("tts_mute_cooldown_sec", 0.30))
+        self.tts_mute_cooldown_sec = float(stt_cfg.get("tts_mute_cooldown_sec", 0.25))
         self.stay_attentive_after_wake = bool(stt_cfg.get("stay_attentive_after_wake", True))
         self.idle_checkin_sec = float(stt_cfg.get("idle_checkin_sec", 180.0))
         self.owner_name = str(config.get("profile", {}).get("owner_name", "Loreny"))
         self.barge_in_enabled = bool(stt_cfg.get("barge_in_enabled", True))
+        self.whisper_lazy_load = bool(stt_cfg.get("whisper_enabled", True)) and not bool(stt_cfg.get("whisper_preload", False))
+        self.whisper_min_free_ram_mb = int(stt_cfg.get("whisper_min_free_ram_mb", 300))
+        self.dynamic_greeting_enabled = bool(stt_cfg.get("dynamic_greeting", True))
+        self._has_greeted_session = False
         self.emergency_phrase = normalize_pt(str(stt_cfg.get("emergency_phrase", "silêncio total")))
 
         priv_cfg = config.get("privacy", {})
@@ -151,6 +210,7 @@ class VoicePipeline:
         self.enforce_verification = bool(vp_cfg.get("enforce_verification", True))
 
         sample_rate = int(config.get("audio", {}).get("sample_rate", 16000))
+        self.sample_rate = sample_rate
         block_size = max(128, int(config.get("audio", {}).get("block_size", 512)))
         chunk_ms = (block_size / max(1, sample_rate)) * 1000.0
         preroll_chunks_max = max(5, int(round(self.preroll_ms / max(1.0, chunk_ms))))
@@ -166,6 +226,7 @@ class VoicePipeline:
         self._dictation_active = threading.Event()
         self._dictation_paused = threading.Event()
         self._is_speaking = threading.Event()
+        self._media_playing: bool = False
         self._mute_mic_until: float = 0.0
         self._last_timings: dict[str, float] = {}
         self._barge_in_hits = 0
@@ -181,6 +242,11 @@ class VoicePipeline:
         self._last_speaker_verified: bool = False
         self._last_speaker_enrolled: bool = False
         self._last_speaker_score: float = 1.0
+        self._text_cmd_lock = threading.Lock()
+        self._waiting_confirmation = threading.Event()
+        self._typed_confirm_received = threading.Event()
+        self._typed_confirm_text: str = ""
+        self._typed_confirm_speak: bool | None = None
         if gemini_live is not None:
             self.gemini_live: GeminiLiveAssistant | None = gemini_live
         elif bool(config.get("integrations", {}).get("gemini_live", {}).get("enabled", False)):
@@ -303,9 +369,9 @@ class VoicePipeline:
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
         if self._is_speaking.is_set():
             if self.barge_in_enabled and not self._barge_in_triggered.is_set():
-                mic_lvl = compute_normalized_rms(chunk, noise_floor=0.004, gain=10.0)
-                # Require sustained speech clearly louder than speaker playback to avoid self-echo
-                threshold = max(0.45, self._speaking_out_level * 1.80 + 0.25)
+                mic_lvl = compute_normalized_rms(chunk, noise_floor=0.005, gain=8.0)
+                # Require sustained louder speech well above TTS playback so speaker echo never self-interrupts
+                threshold = max(0.72, self._speaking_out_level * 1.90 + 0.35)
                 if mic_lvl > threshold:
                     self._barge_in_hits += 1
                     if self._barge_in_hits >= 8:
@@ -372,6 +438,8 @@ class VoicePipeline:
         last_partial = ""
 
         while not self._stop_event.is_set():
+            if self._waiting_confirmation.is_set() and self._typed_confirm_received.is_set():
+                break
             now = time.monotonic()
             if not heard_speech and (now - started) >= timeout_sec:
                 break
@@ -406,7 +474,7 @@ class VoicePipeline:
                 last_activity = time.monotonic()
             else:
                 partial = self.vosk.get_command_partial()
-                if partial and partial != last_partial:
+                if partial and partial != last_partial and len(partial.strip()) >= 2 and voiced_chunks >= 1:
                     last_partial = partial
                     if not heard_speech:
                         speech_started_at = time.monotonic()
@@ -424,24 +492,47 @@ class VoicePipeline:
         vosk_conf = sum(confs) / len(confs) if confs else 0.0
         vosk_norm = normalize_pt(vosk_text)
 
-        if not heard_speech or (voiced_chunks < 3 and not vosk_text):
+        if not heard_speech or (voiced_chunks < 3 and len(vosk_text) < 3):
             self._last_timings = {"capture_ms": capture_ms, "stt_ms": 0.0}
             return "", 0.0, audio
 
-        # Fast-path (<50ms): if Vosk already nailed a core local command, skip Whisper
-        if vosk_text and vosk_conf >= 0.80 and any(p in vosk_norm for p in FAST_VOSK_PHRASES):
+        # Fast-path (<50ms): only when Vosk nailed an exact core local command
+        if vosk_text and vosk_conf >= 0.85 and vosk_norm in FAST_VOSK_PHRASES:
             self._last_timings = {"capture_ms": capture_ms, "stt_ms": 0.0}
             return vosk_text, vosk_conf, audio
 
-        # Prefer high-accuracy offline faster-whisper when loaded (understands WhatsApp, Gmail, normal voice)
         stt_started = time.monotonic()
-        if self.whisper is not None and self.whisper.is_ready and audio.size >= 4000:
+        offline_only = bool(self.config.get("privacy", {}).get("offline_only", False))
+
+        # 1. Cloud-first Gemini STT (Antigravity F5-style accuracy, ~0 MB local model RAM)
+        if not offline_only and self.gemini_stt is not None and self.gemini_stt.is_ready and audio.size >= 3200:
             self.on_state(OrbState.THINKING)
-            w_res = self.whisper.transcribe(audio)
+            g_res = self.gemini_stt.transcribe(audio, sample_rate=self.sample_rate)
             stt_ms = (time.monotonic() - stt_started) * 1000.0
             self._last_timings = {"capture_ms": capture_ms, "stt_ms": stt_ms}
-            if w_res.text and w_res.confidence >= 0.35:
-                return w_res.text, max(0.65, w_res.confidence), audio
+            if g_res.text and g_res.confidence >= 0.50:
+                return g_res.text, g_res.confidence, audio
+
+        # 2. Offline fallback: faster-whisper (preloaded or lazy-loaded only when RAM permits)
+        if self.whisper is not None and audio.size >= 4000:
+            if not self.whisper.is_ready and self.whisper_lazy_load:
+                avail_mb = _get_available_ram_mb() if hasattr(self.whisper, "_model") else None
+                if avail_mb is not None and avail_mb < self.whisper_min_free_ram_mb:
+                    logger.warning(
+                        "[STT] RAM livre baixa (%.0f MB < %d MB); pulando Whisper local e mantendo Vosk leve.",
+                        avail_mb,
+                        self.whisper_min_free_ram_mb,
+                    )
+                else:
+                    logger.info("[STT] Carregando Whisper local sob demanda (fallback offline)...")
+                    self.whisper.load()
+            if self.whisper.is_ready:
+                self.on_state(OrbState.THINKING)
+                w_res = self.whisper.transcribe(audio)
+                stt_ms = (time.monotonic() - stt_started) * 1000.0
+                self._last_timings = {"capture_ms": capture_ms, "stt_ms": stt_ms}
+                if w_res.text and w_res.confidence >= 0.35:
+                    return w_res.text, max(0.65, w_res.confidence), audio
 
         stt_ms = (time.monotonic() - stt_started) * 1000.0
         self._last_timings = {"capture_ms": capture_ms, "stt_ms": stt_ms}
@@ -460,19 +551,115 @@ class VoicePipeline:
             wf.setframerate(int(self.config.get("audio", {}).get("sample_rate", 16000)))
             wf.writeframes(pcm.tobytes())
 
+    def _emit_chat(self, role: str, text: str) -> None:
+        if self.on_chat_message is not None and text:
+            try:
+                self.on_chat_message(role, text)
+            except Exception:
+                pass
+
+    def _deliver_reply(
+        self,
+        text: str,
+        *,
+        final_state: OrbState = OrbState.SLEEPING,
+        speak_reply: bool = True,
+    ) -> bool:
+        if not text:
+            self.on_state(final_state)
+            return False
+        if not speak_reply:
+            self._emit_chat("assistant", text)
+            self.on_state(final_state)
+            self._last_user_activity_at = time.monotonic()
+            return False
+        interrupted = self._speak(text, final_state=final_state)
+        self._last_user_activity_at = time.monotonic()
+        return interrupted
+
+    def submit_text_command(self, text: str, speak_reply: bool = True) -> None:
+        """Process a typed command or reply from QuickChatDrawer without blocking UI."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if self._waiting_confirmation.is_set():
+            self._typed_confirm_text = clean
+            self._typed_confirm_speak = speak_reply
+            self._typed_confirm_received.set()
+            return
+
+        def _worker() -> None:
+            with self._text_cmd_lock:
+                self._last_user_activity_at = time.monotonic()
+                self._idle_checkin_sent = False
+                stop_tts = getattr(self.tts, "stop", None)
+                if callable(stop_tts) and self._is_speaking.is_set():
+                    try:
+                        stop_tts()
+                    except Exception:
+                        pass
+
+                norm_text = normalize_pt(clean)
+                ctrl = self.emergency_controller
+                is_emergency = (
+                    self.emergency_phrase in norm_text
+                    or (ctrl is not None and ctrl.is_emergency_phrase(clean))
+                    or EmergencyStopController.is_emergency_phrase(clean)
+                )
+                if is_emergency:
+                    self._continuous_mode.clear()
+                    if ctrl is not None:
+                        ctrl.trigger(reason=f"text:{clean}")
+                    self.on_emergency_pause()
+                    return
+
+                self.on_state(OrbState.THINKING)
+                enrolled = bool(getattr(self.verifier, "is_enrolled", False))
+                resp = self.brain.request(
+                    {
+                        "type": "command",
+                        "text": clean,
+                        "confidence": 1.0,
+                        "speakerVerified": True,
+                        "speakerEnrolled": enrolled,
+                        "speakerScore": 1.0,
+                        "timestamp": datetime.now().isoformat(),
+                    }
+                )
+                self._process_brain_response(resp, speak_reply=speak_reply)
+
+        threading.Thread(target=_worker, name="voice-pipeline-text", daemon=True).start()
+
+    def _toggle_media_play_pause(self) -> None:
+        """Toggle system media playback (VK_MEDIA_PLAY_PAUSE) on Windows without blocking."""
+        if sys.platform != "win32":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            user32.keybd_event(0xB3, 0, 0, 0)
+            user32.keybd_event(0xB3, 0, 2, 0)
+        except Exception:
+            pass
+
     def _speak(self, text: str, final_state: OrbState = OrbState.SLEEPING) -> bool:
         if not text:
             self.on_state(final_state)
             return False
         logger.info("[SPEAK] %s", text)
+        self._emit_chat("assistant", text)
         self._barge_in_hits = 0
         self._barge_in_triggered.clear()
         self._speaking_out_level = 0.0
         tts_started = time.monotonic()
         self._is_speaking.set()
         interrupted = False
+        paused_for_speech = False
         try:
             if self.tts.is_ready:
+                if self._media_playing:
+                    self._toggle_media_play_pause()
+                    paused_for_speech = True
+                    time.sleep(0.12)
                 self.on_state(OrbState.SPEAKING)
 
                 def _track_level(lvl: float) -> None:
@@ -484,6 +671,9 @@ class VoicePipeline:
         except Exception as exc:
             logger.exception("[TTS_ERROR] %s", exc)
         finally:
+            if paused_for_speech and self._media_playing:
+                time.sleep(0.15)
+                self._toggle_media_play_pause()
             self._last_timings["tts_ms"] = (time.monotonic() - tts_started) * 1000.0
             self._speaking_out_level = 0.0
             if interrupted:
@@ -560,11 +750,12 @@ class VoicePipeline:
 
         if len(text.strip()) < 3 or confidence < 0.42:
             logger.info("[IGNORED_NOISE] Comando muito curto ou baixa confiança (conf=%.2f)", confidence)
-            self.on_state(OrbState.SLEEPING)
+            self.on_state(OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING)
             return False
 
         self._last_user_activity_at = time.monotonic()
         self._idle_checkin_sent = False
+        self._emit_chat("user", text)
 
         self.on_state(OrbState.THINKING)
         self._maybe_save_raw_audio(audio)
@@ -587,6 +778,7 @@ class VoicePipeline:
         self._last_speaker_enrolled = vr.enrolled
         self._last_speaker_score = vr.score
 
+        prosody = _extract_voice_prosody(audio, text, self.sample_rate)
         brain_started = time.monotonic()
         resp = self.brain.request(
             {
@@ -596,6 +788,7 @@ class VoicePipeline:
                 "speakerVerified": speaker_verified,
                 "speakerEnrolled": vr.enrolled,
                 "speakerScore": vr.score,
+                "voiceProsody": prosody,
                 "timestamp": datetime.now().isoformat(),
             }
         )
@@ -616,15 +809,34 @@ class VoicePipeline:
         )
         return interrupted
 
-    def _process_brain_response(self, resp: dict[str, Any]) -> bool:
+    def _process_brain_response(self, resp: dict[str, Any], *, speak_reply: bool = True) -> bool:
         status = resp.get("status", "error")
         reply = str(resp.get("reply", ""))
 
         if status == "needs_confirmation":
-            interrupted = self._speak(reply or "Confirma esta ação?", final_state=OrbState.LISTENING)
+            interrupted = self._deliver_reply(
+                reply or "Confirma esta ação?",
+                final_state=OrbState.LISTENING,
+                speak_reply=speak_reply,
+            )
             if not interrupted:
                 self._drain_queue()
-            answer_text, _, _ = self._listen_utterance(timeout_sec=5.5)
+            self._typed_confirm_text = ""
+            self._typed_confirm_speak = None
+            self._typed_confirm_received.clear()
+            self._waiting_confirmation.set()
+            follow_speak = speak_reply
+            try:
+                answer_text, _, _ = self._listen_utterance(timeout_sec=10.0 if not speak_reply else 5.5)
+                if self._typed_confirm_received.is_set() and self._typed_confirm_text:
+                    answer_text = self._typed_confirm_text
+                    if self._typed_confirm_speak is not None:
+                        follow_speak = self._typed_confirm_speak
+            finally:
+                self._waiting_confirmation.clear()
+                self._typed_confirm_received.clear()
+                self._typed_confirm_text = ""
+                self._typed_confirm_speak = None
             norm = normalize_pt(answer_text)
             logger.info("[CONFIRM_HEARD] %r", answer_text)
             confirmed = any(w in norm.split() or w in norm for w in CONFIRM_WORDS) and not any(
@@ -638,13 +850,13 @@ class VoicePipeline:
                     "confirmed": confirmed,
                 }
             )
-            return self._process_brain_response(follow)
+            return self._process_brain_response(follow, speak_reply=follow_speak)
 
         if status == "needs_pin":
             action_summary = str(resp.get("actionSummary", resp.get("reply", "Ação sensível")))
             challenge = resp.get("challengePhrase")
             if reply:
-                self._speak(reply, final_state=OrbState.THINKING)
+                self._deliver_reply(reply, final_state=OrbState.THINKING, speak_reply=speak_reply)
             accepted, pin, challenge_answer = self.request_pin(action_summary, challenge)
             pin_ok = bool(accepted and self.vault.verify_pin(pin))
             follow = self.brain.request(
@@ -656,24 +868,53 @@ class VoicePipeline:
                     "challengeAnswer": challenge_answer,
                 }
             )
-            return self._process_brain_response(follow)
+            return self._process_brain_response(follow, speak_reply=speak_reply)
 
         if status == "offline":
-            return self._speak(reply or "Estou offline no momento.", final_state=OrbState.OFFLINE)
+            return self._deliver_reply(
+                reply or "Estou offline no momento.",
+                final_state=OrbState.OFFLINE,
+                speak_reply=speak_reply,
+            )
         if status in ("error", "denied"):
             next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
-            return self._speak(reply or "Ação não autorizada.", final_state=OrbState.ERROR if not self._continuous_mode.is_set() else next_st)
+            return self._deliver_reply(
+                reply or "Ação não autorizada.",
+                final_state=OrbState.ERROR if not self._continuous_mode.is_set() else next_st,
+                speak_reply=speak_reply,
+            )
 
         ctrl = resp.get("controlAction")
         if ctrl == "continuous_on":
             self._continuous_mode.set()
-            return self._speak(reply, final_state=OrbState.LISTENING)
+            return self._deliver_reply(reply, final_state=OrbState.LISTENING, speak_reply=speak_reply)
         if ctrl == "continuous_off":
             self._continuous_mode.clear()
-            return self._speak(reply, final_state=OrbState.SLEEPING)
+            return self._deliver_reply(reply, final_state=OrbState.SLEEPING, speak_reply=speak_reply)
+        if ctrl in ("media_started", "media_resumed"):
+            self._media_playing = True
+        elif ctrl == "media_paused":
+            self._media_playing = False
+        elif ctrl == "tts_speed_slow":
+            self.tts.length_scale = 1.45
+        elif ctrl == "tts_speed_very_slow":
+            self.tts.length_scale = 1.65
+        elif ctrl == "tts_speed_normal":
+            self.tts.length_scale = 1.0
+        elif ctrl == "tts_speed_fast":
+            self.tts.length_scale = 0.88
 
         next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
-        interrupted = self._speak(reply, final_state=next_st)
+        if ctrl == "tts_pace_once_slow":
+            prev_scale = self.tts.length_scale
+            self.tts.length_scale = max(prev_scale, 1.50)
+            try:
+                interrupted = self._deliver_reply(reply, final_state=next_st, speak_reply=speak_reply)
+            finally:
+                self.tts.length_scale = prev_scale
+            return interrupted
+
+        interrupted = self._deliver_reply(reply, final_state=next_st, speak_reply=speak_reply)
         if ctrl == "quit_app" and self.on_quit_app is not None:
             self.on_quit_app()
         return interrupted
@@ -689,21 +930,71 @@ class VoicePipeline:
             return False
         return self._handle_command(text, conf, audio)
 
-    def _activate_listening(self, include_preroll: bool) -> None:
+    def _get_wake_greeting(self) -> str:
+        """Fetch dynamic Jarvis greeting/briefing from Brain with instant offline fallback."""
+        is_first = not self._has_greeted_session
+        self._has_greeted_session = True
+        if self.dynamic_greeting_enabled and self.brain is not None and getattr(self.brain, "is_connected", False):
+            try:
+                resp = self.brain.request(
+                    {
+                        "type": "wake_greeting",
+                        "isFirstWake": is_first,
+                        "ownerName": self.owner_name,
+                    },
+                    timeout=4.5,
+                )
+                if resp.get("status") == "ok" and resp.get("isGreeting") and resp.get("reply"):
+                    return str(resp["reply"]).strip()
+            except Exception as exc:
+                logger.debug("[WAKE_GREETING] Fallback local: %s", exc)
+        return build_time_greeting(self.owner_name)
+
+    def _activate_listening(self, include_preroll: bool, from_wake_word: bool = False) -> None:
         self._last_user_activity_at = time.monotonic()
         self._idle_checkin_sent = False
         if self.stay_attentive_after_wake:
             self._continuous_mode.set()
         self.on_state(OrbState.LISTENING)
-        self._is_speaking.set()
-        try:
-            play_listening_chime()
-            time.sleep(0.08)
-            self._drain_queue()
-        finally:
-            self._is_speaking.clear()
-        greeting_interrupted = self._speak(build_time_greeting(self.owner_name), final_state=OrbState.LISTENING)
-        preroll = list(self._preroll) if (include_preroll and not greeting_interrupted) else []
+
+        continued_chunks: list[np.ndarray] = []
+        user_continuing_speech = False
+        if from_wake_word:
+            # Check briefly (~220ms) if user kept speaking continuously right after "Ônix, ..."
+            probe_until = time.monotonic() + 0.22
+            voiced_hits = 0
+            while not self._stop_event.is_set() and time.monotonic() < probe_until:
+                try:
+                    c = self._queue.get(timeout=0.04)
+                except queue.Empty:
+                    continue
+                if c is None:
+                    break
+                continued_chunks.append(c)
+                is_v, _ = self._vad.is_speech(c, fallback_rms_thresh=0.045)
+                if is_v:
+                    voiced_hits += 1
+            user_continuing_speech = voiced_hits >= 2
+
+        if user_continuing_speech:
+            logger.info("[WAKE] Fala contínua detectada (%d chunks); pulando saudação.", len(continued_chunks))
+            preroll = list(continued_chunks)
+        else:
+            self._is_speaking.set()
+            try:
+                play_listening_chime()
+                time.sleep(0.06)
+                self._drain_queue()
+            finally:
+                self._is_speaking.clear()
+            greeting_text = self._get_wake_greeting()
+            greeting_interrupted = self._speak(greeting_text, final_state=OrbState.LISTENING)
+            preroll = (
+                list(continued_chunks) + list(self._preroll)
+                if (include_preroll and not greeting_interrupted)
+                else []
+            )
+
         text, conf, audio = self._listen_utterance(
             timeout_sec=self.listen_timeout_sec,
             preroll_chunks=preroll,
@@ -875,13 +1166,13 @@ class VoicePipeline:
                         (compute_normalized_rms(c, noise_floor=0.002, gain=12.0) for c in recent),
                         default=0.0,
                     )
-                    if peak_rms < 0.018:
+                    if peak_rms < 0.008:
                         logger.info("[WAKE_IGNORED] Energia muito baixa (rms=%.3f)", peak_rms)
                         self._preroll.clear()
                         self.vosk.reset_wake()
                         continue
                     logger.info("[WAKE] Palavra de ativação detectada (rms=%.3f)", peak_rms)
-                    self._activate_listening(include_preroll=False)
+                    self._activate_listening(include_preroll=False, from_wake_word=True)
             except Exception as exc:
                 logger.exception("[PIPELINE_ERROR] %s", exc)
                 self.on_state(OrbState.ERROR)

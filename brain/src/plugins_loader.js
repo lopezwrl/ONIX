@@ -6,13 +6,15 @@ import { normalizeText } from "./security.js";
 const VALID_RISKS = new Set(["low", "medium", "high"]);
 
 const PHONETIC_REPLACEMENTS = [
+  [/^((?:oi|ol[aá]|ei|hey)[,\s]+)?(?:[ôo]nibus|onibus|[óo]nix|unix|f[ôo]nix|phonics|onex|[ôo]nis|onis)\b/i, "$1Ônix"],
   [/\b(g|ge|de|e|em)\s+(meio|maio|mail)\b/gi, "gmail"],
   [/\b(e-?mail|imeio|imeil)\b/gi, "email"],
   [/\b(guit[ie]?|git)\s+(rabe|rabi|hubi|hub)\b/gi, "github"],
   [/\b(iu|you|e\s+o)\s+tube\b/gi, "youtube"],
   [/\b(tique\s+toque|tic\s+toc|tik\s+tok)\b/gi, "tiktok"],
   [/\b(uatis\s+api|whats\s+up|zap\s+zap)\b/gi, "whatsapp"],
-  [/\b(abrir|abre)\s+breivi\b/gi, "$1 brave"],
+  [/\b(abrir|abre|fechar|fecha)\s+(?:o\s+)?(?:breivi|brav[ei]?)\b/gi, "$1 brave"],
+  [/\btouca\b/gi, "toca"],
 ];
 
 export function fixPhoneticStt(text) {
@@ -70,6 +72,14 @@ export async function loadPlugins(pluginsDir) {
   return registry;
 }
 
+export function stripWakePrefix(text) {
+  const norm = normalizeText(text);
+  const trimmed = norm
+    .replace(/^(?:(?:oi|ola|ei|hey)\s+)?(?:onix|onic|onis|onex|onyx|phonics|fonix|unix|onibus|computador|assistente|chat)\b\s*/i, "")
+    .trim();
+  return trimmed || norm;
+}
+
 /**
  * Matches normalized transcript against registered plugin phrases:
  * 1) Exact substring match (longest wins)
@@ -77,7 +87,7 @@ export async function loadPlugins(pluginsDir) {
  */
 export function matchPluginByPhrase(transcript, pluginRegistry) {
   const corrected = fixPhoneticStt(transcript);
-  const norm = normalizeText(corrected).replace(/^(onix|computador|assistente|chat)\s+/i, "").trim();
+  const norm = stripWakePrefix(corrected);
   if (!norm) return null;
 
   let best = null;

@@ -18,6 +18,7 @@ export class EncryptedDatabase {
     const escapedKey = String(encryptionKey).replace(/'/g, "''");
     this.db.pragma("cipher = 'sqlcipher'");
     this.db.pragma(`key = '${escapedKey}'`);
+    this.db.pragma("foreign_keys = ON");
     this.db.pragma("journal_mode = WAL");
     this._migrate();
   }
@@ -81,7 +82,174 @@ export class EncryptedDatabase {
         content TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
       );
+
+      CREATE TABLE IF NOT EXISTS scheduled_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        summary TEXT NOT NULL,
+        start_iso TEXT NOT NULL,
+        end_iso TEXT NOT NULL,
+        when_label TEXT NOT NULL DEFAULT '',
+        google_event_id TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
+
+      CREATE TABLE IF NOT EXISTS email_preferences (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        UNIQUE(kind, value)
+      );
+
+      CREATE TABLE IF NOT EXISTS companion_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mood TEXT NOT NULL DEFAULT 'neutral',
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
+
+      CREATE TABLE IF NOT EXISTS study_topics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        review_count INTEGER NOT NULL DEFAULT 0,
+        last_reviewed_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
     `);
+  }
+
+  addStudyTopic(topic, notes = "") {
+    const clean = String(topic || "").trim().slice(0, 120);
+    if (!clean) return null;
+    const info = this.db
+      .prepare(`INSERT INTO study_topics (topic, notes) VALUES (?, ?)`)
+      .run(clean, String(notes || "").trim().slice(0, 500));
+    this.logAudit("study_topic_added", { studyId: info.lastInsertRowid, topic: clean });
+    return Number(info.lastInsertRowid);
+  }
+
+  listStudyTopics(limit = 10) {
+    return this.db
+      .prepare(
+        `SELECT id, topic, notes, review_count, last_reviewed_at, created_at
+         FROM study_topics
+         ORDER BY review_count ASC, id DESC
+         LIMIT ?`
+      )
+      .all(limit);
+  }
+
+  markStudyReviewed(id) {
+    const res = this.db
+      .prepare(
+        `UPDATE study_topics
+         SET review_count = review_count + 1,
+             last_reviewed_at = datetime('now', 'localtime')
+         WHERE id = ?`
+      )
+      .run(Number(id));
+    return res.changes > 0;
+  }
+
+  getSuccessfulActionHistory(limit = 300) {
+    return this.db
+      .prepare(
+        `SELECT action_name, args_json, created_at
+         FROM executed_actions
+         WHERE status = 'ok'
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(limit);
+  }
+
+  addCompanionMemory(mood, summary) {
+    const cleanSummary = String(summary || "").trim().slice(0, 240);
+    if (!cleanSummary) return false;
+    this.db
+      .prepare(`INSERT INTO companion_memories (mood, summary) VALUES (?, ?)`)
+      .run(String(mood || "neutral").trim(), cleanSummary);
+    return true;
+  }
+
+  listCompanionMemories(limit = 6) {
+    return this.db
+      .prepare(`SELECT id, mood, summary, created_at FROM companion_memories ORDER BY id DESC LIMIT ?`)
+      .all(limit);
+  }
+
+  addScheduledEvent({ summary, startIso, endIso, whenLabel = "", googleEventId = "" }) {
+    const info = this.db
+      .prepare(
+        `INSERT INTO scheduled_events (summary, start_iso, end_iso, when_label, google_event_id)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(summary || "").trim(),
+        String(startIso || ""),
+        String(endIso || ""),
+        String(whenLabel || ""),
+        String(googleEventId || "")
+      );
+    this.logAudit("scheduled_event_added", { eventId: info.lastInsertRowid, summary: String(summary || "") });
+    return Number(info.lastInsertRowid);
+  }
+
+  listScheduledEvents(query = "", limit = 15) {
+    const q = String(query || "").trim();
+    if (q) {
+      return this.db
+        .prepare(
+          `SELECT id, summary, start_iso, end_iso, when_label, google_event_id, created_at
+           FROM scheduled_events
+           WHERE lower(summary) LIKE lower(?)
+           ORDER BY id DESC LIMIT ?`
+        )
+        .all(`%${q}%`, limit);
+    }
+    return this.db
+      .prepare(
+        `SELECT id, summary, start_iso, end_iso, when_label, google_event_id, created_at
+         FROM scheduled_events
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(limit);
+  }
+
+  addEmailPreference(kind, value) {
+    const cleanKind = String(kind || "").trim().toLowerCase();
+    const cleanVal = String(value || "").trim();
+    if (!cleanKind || !cleanVal) return false;
+    this.db
+      .prepare(`INSERT OR IGNORE INTO email_preferences (kind, value) VALUES (?, ?)`)
+      .run(cleanKind, cleanVal);
+    this.logAudit("email_preference_added", { kind: cleanKind, value: cleanVal });
+    return true;
+  }
+
+  removeEmailPreference(kind, value) {
+    const cleanKind = String(kind || "").trim().toLowerCase();
+    const cleanVal = String(value || "").trim().toLowerCase();
+    const res = this.db
+      .prepare(`DELETE FROM email_preferences WHERE kind = ? AND lower(value) = ?`)
+      .run(cleanKind, cleanVal);
+    return res.changes > 0;
+  }
+
+  getEmailPreferences() {
+    const rows = this.db
+      .prepare(`SELECT kind, value FROM email_preferences ORDER BY id ASC`)
+      .all();
+    const interests = [];
+    const vipSenders = [];
+    const blockedSenders = [];
+    for (const r of rows) {
+      if (r.kind === "interest") interests.push(r.value);
+      else if (r.kind === "vip") vipSenders.push(r.value);
+      else if (r.kind === "blocked") blockedSenders.push(r.value);
+    }
+    return { interests, vipSenders, blockedSenders };
   }
 
   addNote(content) {
@@ -187,19 +355,54 @@ export class EncryptedDatabase {
       .all(offsetStr, limit);
   }
 
-  purgeOlderThan(days) {
-    if (!Number.isFinite(days) || days <= 0) return 0;
-    const param = `-${Math.floor(days)} days`;
-    const r1 = this.db
-      .prepare(`DELETE FROM heard_commands WHERE created_at < datetime('now', 'localtime', ?)`)
-      .run(param);
-    this.db
-      .prepare(`DELETE FROM unrecognized_voice_attempts WHERE created_at < datetime('now', 'localtime', ?)`)
-      .run(param);
-    this.db
-      .prepare(`DELETE FROM audit_log WHERE created_at < datetime('now', 'localtime', ?)`)
-      .run(param);
-    return r1.changes;
+  purgeOlderThan(days, maxRows = 500) {
+    let totalDeleted = 0;
+    if (Number.isFinite(days) && days > 0) {
+      const param = `-${Math.floor(days)} days`;
+      const r1 = this.db
+        .prepare(`DELETE FROM heard_commands WHERE created_at < datetime('now', 'localtime', ?)`)
+        .run(param);
+      const r2 = this.db
+        .prepare(`DELETE FROM unrecognized_voice_attempts WHERE created_at < datetime('now', 'localtime', ?)`)
+        .run(param);
+      const r3 = this.db
+        .prepare(`DELETE FROM audit_log WHERE created_at < datetime('now', 'localtime', ?)`)
+        .run(param);
+      totalDeleted += r1.changes + r2.changes + r3.changes;
+    }
+
+    // Clean orphaned child rows left from earlier sessions before foreign_keys=ON
+    totalDeleted += this.db
+      .prepare(`DELETE FROM executed_actions WHERE command_id IS NOT NULL AND command_id NOT IN (SELECT id FROM heard_commands)`)
+      .run().changes;
+    totalDeleted += this.db
+      .prepare(`DELETE FROM confirmations WHERE command_id IS NOT NULL AND command_id NOT IN (SELECT id FROM heard_commands)`)
+      .run().changes;
+
+    if (Number.isFinite(maxRows) && maxRows > 0) {
+      const cap = Math.floor(maxRows);
+      for (const table of ["heard_commands", "unrecognized_voice_attempts", "audit_log"]) {
+        const res = this.db
+          .prepare(`DELETE FROM ${table} WHERE id NOT IN (SELECT id FROM ${table} ORDER BY id DESC LIMIT ?)`)
+          .run(cap);
+        totalDeleted += res.changes;
+      }
+    }
+
+    this.compact({ vacuum: totalDeleted > 0 });
+    return totalDeleted;
+  }
+
+  compact({ vacuum = false } = {}) {
+    try {
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+      if (vacuum) {
+        this.db.exec("VACUUM");
+        this.db.pragma("wal_checkpoint(TRUNCATE)");
+      }
+    } catch {
+      // Non-fatal if DB is busy
+    }
   }
 
   exportAll() {
@@ -222,10 +425,15 @@ export class EncryptedDatabase {
       DELETE FROM heard_commands;
       DELETE FROM unrecognized_voice_attempts;
       DELETE FROM audit_log;
+      DELETE FROM scheduled_events;
+      DELETE FROM email_preferences;
+      DELETE FROM companion_memories;
+      DELETE FROM study_topics;
     `);
   }
 
   close() {
+    this.compact();
     this.db.close();
   }
 }

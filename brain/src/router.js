@@ -320,7 +320,7 @@ export class CommandRouter {
         const finalArgs = { ...(gem.action.args || {}) };
         if (gem.plugin?.name === "answer") {
           const wantsSlow = /\b(devagar|pausadamente|pausado|bem\s+lento|com\s+calma)\b/i.test(cleanText);
-          if ((wantsSlow || userMood.suggestedPacing === "slow") && !finalArgs.pacing) {
+          if (wantsSlow && !finalArgs.pacing) {
             finalArgs.pacing = "slow";
           }
           if (finalArgs.pacing === "slow" && typeof finalArgs.text === "string" && !finalArgs.text.includes("...")) {

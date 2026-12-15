@@ -1850,6 +1850,24 @@ test("Etapa 9: calendar remembers scheduled events across late-night UTC boundar
     assert.equal(pauseRes.controlAction, "media_paused");
     assert.match(capturedPs, /0xB3/);
 
+    let skipPs = "";
+    const skipTwoRes = await mediaPlugin.execute(
+      {},
+      {
+        transcript: "onix saltar duas musicas",
+        platform: "win32",
+        execFileFn: async (_cmd, args) => {
+          skipPs = String(args?.[4] || "");
+          return { stdout: "" };
+        },
+      }
+    );
+    assert.equal(skipTwoRes.status, "ok");
+    assert.equal(skipTwoRes.count, 2);
+    assert.match(skipTwoRes.reply, /Pulando 2 músicas/);
+    assert.match(skipPs, /0xB0/);
+    assert.match(skipPs, /\$i -lt 2/);
+
     const utilPlugin = pluginRegistry.get("quick_utilities");
     const currRes = await utilPlugin.execute(
       { mode: "currency", amount: 10, fromCurrency: "USD", toCurrency: "BRL" },

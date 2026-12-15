@@ -580,6 +580,7 @@ export class CommandRouter {
       dryRun: this.dryRun,
       telegramBot: this.telegramBot,
       systemProfile: this.systemProfile,
+      sessionState: this.sessionState,
       scheduleTimer: (seconds, label) => this._scheduleTimer(seconds, label),
       cancelTimers: () => this._cancelTimers(),
       getNextTimerRemainingSec: () => this._getNextTimerRemainingSec(),

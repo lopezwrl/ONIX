@@ -66,6 +66,7 @@ export default {
     properties: {
       site: { type: "string", maxLength: 40 },
       query: { type: "string", maxLength: 200 },
+      newTab: { type: "boolean" },
     },
   },
   async execute(args, ctx) {
@@ -150,12 +151,36 @@ export default {
     }
 
     const profile = ctx.systemProfile || {};
-    openUrlInBrowser(url, ctx);
+    const wantsNewTab = Boolean(args?.newTab) || /\b(nova\s+aba|em\s+outra\s+aba|outra\s+aba)\b/i.test(norm);
+    const tabCategory = isMusicPlay
+      ? "music"
+      : url.includes("google.com/search")
+        ? "search"
+        : `site:${label}`;
+    const reuseTitleHint = isMusicPlay
+      ? "YouTube"
+      : tabCategory === "search"
+        ? "Google"
+        : label;
+
+    const tabsMap = ctx.sessionState?.reusableTabs || (ctx.sessionState ? (ctx.sessionState.reusableTabs = {}) : null);
+    const canReuse = !wantsNewTab && Boolean(tabsMap?.[tabCategory]);
+    openUrlInBrowser(url, {
+      ...ctx,
+      reuseTab: canReuse,
+      reuseTitleHint,
+    });
+    if (tabsMap) {
+      tabsMap[tabCategory] = true;
+    }
+
     const browserName = profile.defaultBrowser || "navegador padrão";
+    const reuseSuffix = canReuse ? " (na mesma aba)" : "";
     return {
       status: "ok",
+      reusedTab: canReuse,
       ...(isMusicPlay ? { controlAction: "media_started" } : {}),
-      reply: `Abrindo ${label} no ${browserName}.`,
+      reply: `Abrindo ${label} no ${browserName}${reuseSuffix}.`,
     };
   },
 };

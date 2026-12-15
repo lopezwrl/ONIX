@@ -1879,6 +1879,26 @@ test("Etapa 9: calendar remembers scheduled events across late-night UTC boundar
     );
     assert.equal(currRes.status, "ok");
     assert.match(currRes.reply, /58,40 BRL/);
+
+    // 9. open_browser reuses existing tab for music/search unless newTab=true
+    const browserPlugin = pluginRegistry.get("open_browser");
+    const tabSession = {};
+    const firstMusic = await browserPlugin.execute(
+      { site: "youtube music", query: "Justin Bieber" },
+      { transcript: "toca justin bieber", rawTranscript: "toca Justin Bieber", sessionState: tabSession, dryRun: false, systemProfile: { defaultBrowser: "brave" }, platform: "darwin" }
+    );
+    assert.equal(firstMusic.reusedTab, false);
+    const secondMusic = await browserPlugin.execute(
+      { site: "youtube music", query: "Shawn Mendes" },
+      { transcript: "toca shawn mendes", rawTranscript: "toca Shawn Mendes", sessionState: tabSession, dryRun: false, systemProfile: { defaultBrowser: "brave" }, platform: "darwin" }
+    );
+    assert.equal(secondMusic.reusedTab, true);
+    assert.match(secondMusic.reply, /na mesma aba/);
+    const explicitNewTab = await browserPlugin.execute(
+      { site: "youtube music", query: "Coldplay", newTab: true },
+      { transcript: "abra uma nova aba e toca coldplay", rawTranscript: "abra uma nova aba e toca Coldplay", sessionState: tabSession, dryRun: false, systemProfile: { defaultBrowser: "brave" }, platform: "darwin" }
+    );
+    assert.equal(explicitNewTab.reusedTab, false);
   } finally {
     if (prevEmailToken === undefined) delete process.env.EMAIL_OAUTH_TOKEN;
     else process.env.EMAIL_OAUTH_TOKEN = prevEmailToken;

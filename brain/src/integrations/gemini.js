@@ -148,7 +148,7 @@ export async function interpretWithGemini({
       ? `Apps instalados no PC (use pluginName="open_app"): ${installedNames.join(", ")}.`
       : "",
     stateLine,
-    `Navegador padrão: ${systemProfile?.defaultBrowser || "brave"}. Para sites não instalados (como YouTube Music, Gmail, GitHub), use pluginName="open_browser".`,
+    `Navegador padrão: ${systemProfile?.defaultBrowser || "brave"}. Para sites não instalados (como YouTube Music, Gmail, GitHub), use pluginName="open_browser" (por padrão reaproveita a mesma aba; só passe newTab=true se a usuária pedir explicitamente "abrir uma nova aba").`,
     "Regras de interpretação de intenção:",
     "- Se a usuária pedir o que temos para hoje, tarefas/e-mails do dia ou briefing ('o que temos para hoje', 'resumo do dia', 'o que temos pra hoje', 'novidades de hoje'), use pluginName='briefing'. Para apenas 'bom dia', 'boa tarde', 'boa noite' ou 'oi ônix' sem pedir tarefas, use pluginName='identity'.",
     "- Para saúde do PC, CPU ou memória ('como está a CPU', 'memória', 'pc travando'), use pluginName='pc_health'.",

@@ -7,6 +7,21 @@ import { interpretWithLocalLLM } from "./integrations/local_llm.js";
 import { generateChallengePhrase, normalizeText } from "./security.js";
 import { analyzeUserMood, getDailyPersonaProfile } from "./emotion_persona.js";
 import { predictUpcomingRoutines } from "./routine_predictor.js";
+import { selectRelevantMemories } from "./memory_retriever.js";
+import {
+  buildGuestBlockedReply,
+  detectGuestBlockedDomain,
+  filterPluginRegistryForGuest,
+  isPluginAllowedForGuest,
+} from "./guest_policy.js";
+import {
+  CLARIFICATION_TTL_MS,
+  detectMissingInformation,
+  isClarificationCancel,
+} from "./clarification.js";
+import { ProactiveScheduler } from "./proactive_scheduler.js";
+import { AutonomyPolicy } from "./autonomy_policy.js";
+import { performUndo } from "./undo_manager.js";
 import { runMultiActionWorkflow } from "./workflow_runner.js";
 import { getSessionSuggestion, recordWorkspaceItem } from "../plugins/workspace_memory.js";
 
@@ -32,6 +47,7 @@ export class CommandRouter {
     mobilePwaInfo = null,
     systemProfile = null,
     pendingRequestTtlMs = PENDING_REQUEST_TTL_MS,
+    geminiRetryOptions = {},
   }) {
     this.config = config;
     this.rootDir = rootDir;
@@ -46,7 +62,9 @@ export class CommandRouter {
     this.mobilePwaInfo = mobilePwaInfo;
     this.systemProfile = systemProfile;
     this.pendingRequestTtlMs = pendingRequestTtlMs;
+    this.geminiRetryOptions = geminiRetryOptions;
     this.pendingRequests = new Map();
+    this.resolvedRequests = new Map();
     this.sessionTrustedPlugins = new Set();
     this.activeTimers = [];
     this.conversationHistory = [];
@@ -64,6 +82,9 @@ export class CommandRouter {
     this._lastRoutineAlertAt = 0;
     this._askedRestoreSession = false;
     this._pendingSessionRestore = false;
+    this._pendingMemoryCapture = false;
+    this._pendingForgetAll = false;
+    this._pendingClarification = null;
 
     this.integrationState = new Map([
       ["email", Boolean(config?.integrations?.email?.enabled)],
@@ -71,6 +92,7 @@ export class CommandRouter {
       ["gemini", config?.integrations?.gemini?.enabled !== false],
       ["telegram", Boolean(config?.integrations?.telegram?.enabled)],
       ["calendar", Boolean(config?.integrations?.calendar?.enabled)],
+      ["proactivity", config?.proactivity?.enabled !== false],
     ]);
 
     for (const [name, enabled] of this.integrationState.entries()) {
@@ -81,6 +103,23 @@ export class CommandRouter {
         this.db.setIntegrationState(name, { enabled, connected: false });
       }
     }
+
+    this.proactiveScheduler = new ProactiveScheduler({
+      config: {
+        ...config,
+        proactivity: {
+          ...(config?.proactivity || {}),
+          enabled: this.isIntegrationEnabled("proactivity"),
+        },
+      },
+      db: this.db,
+      isIntegrationEnabled: (name) => this.isIntegrationEnabled(name),
+      egressLogger: this.egressLogger,
+      fetchFn: this.fetchFn,
+      getNextTimerRemainingSec: () => this._getNextTimerRemainingSec(),
+    });
+
+    this.autonomyPolicy = new AutonomyPolicy(config);
   }
 
   isIntegrationEnabled(name) {
@@ -101,8 +140,45 @@ export class CommandRouter {
     const type = msg?.type;
 
     if (type === "history_list") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("memory") };
+      }
       const entries = this.db.getRecentHistory(Math.min(200, Number(msg.limit || 50)));
       return { id, status: "ok", entries };
+    }
+
+    if (type === "memory_list") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("memory") };
+      }
+      const entries =
+        typeof this.db?.listPersonalMemories === "function"
+          ? this.db.listPersonalMemories({
+              category: String(msg.category || ""),
+              query: String(msg.query || ""),
+              limit: Math.min(200, Number(msg.limit || 50)),
+            })
+          : [];
+      return { id, status: "ok", entries };
+    }
+
+    if (type === "pending_list") {
+      return { id, status: "ok", pending: this.listPendingApprovals() };
+    }
+
+    if (type === "pending_status") {
+      return this._handlePendingStatus({ id, requestId: String(msg.requestId || "") });
+    }
+
+    if (type === "mobile_approve") {
+      return this._handleMobileApprove({
+        id,
+        requestId: String(msg.requestId || ""),
+        approved: Boolean(msg.approved),
+        via: String(msg.via || "mobile_pwa"),
+        pinOk: msg.pinOk === undefined ? null : Boolean(msg.pinOk),
+        challengeAnswer: String(msg.challengeAnswer || ""),
+      });
     }
 
     if (type === "mobile_info") {
@@ -129,22 +205,41 @@ export class CommandRouter {
     }
 
     if (type === "poll_notifications") {
-      if (this.config?.integrations?.proactive_startup_alerts === true) {
-        this._checkProactiveHealth();
-        if (!this.dryRun && !this._askedRestoreSession) {
+      const now = msg.now ? new Date(msg.now) : new Date();
+      const shouldRunProactive = !this.dryRun || Boolean(msg.checkProactive);
+      if (shouldRunProactive && this.proactiveScheduler) {
+        const scheduledAlerts = await this.proactiveScheduler.checkAndCollectAlerts(now, {
+          includeOnline: !this.dryRun,
+        });
+        for (const alert of scheduledAlerts) {
+          this.notifications.push(alert);
+        }
+      }
+      if (
+        this.config?.integrations?.proactive_startup_alerts === true &&
+        (!this.proactiveScheduler || this.proactiveScheduler.canInterrupt(now).allowed)
+      ) {
+        this._checkProactiveHealth(now.getTime());
+        if (!this.dryRun && !this._askedRestoreSession && this.proactiveScheduler?.canInterrupt(now).allowed) {
           this._askedRestoreSession = true;
           const suggestion = getSessionSuggestion(this.rootDir);
           if (suggestion) {
             this._pendingSessionRestore = true;
+            this.proactiveScheduler.recordInterruption(now, "session_restore");
             this.notifications.push(
               `Loreny, vi que antes você estava mexendo em ${suggestion}. Quer que eu abra tudo de novo?`
             );
           }
         }
-        if (!this.dryRun && Date.now() - this._lastRoutineAlertAt >= 3600000) {
-          this._lastRoutineAlertAt = Date.now();
-          const predicted = predictUpcomingRoutines(this.db, new Date(), { maxResults: 1 });
+        if (
+          !this.dryRun &&
+          now.getTime() - this._lastRoutineAlertAt >= 3600000 &&
+          this.proactiveScheduler?.canInterrupt(now).allowed
+        ) {
+          this._lastRoutineAlertAt = now.getTime();
+          const predicted = predictUpcomingRoutines(this.db, now, { maxResults: 1 });
           if (predicted.length > 0) {
+            this.proactiveScheduler.recordInterruption(now, "routine_hint");
             this.notifications.push(`Loreny, ${predicted[0].prompt}`);
           }
         }
@@ -153,13 +248,82 @@ export class CommandRouter {
       return { id, status: "ok", notifications: alerts };
     }
 
+    if (type === "proactivity_config") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("system") };
+      }
+      if (typeof msg.enabled === "boolean") {
+        this.proactiveScheduler.setEnabled(msg.enabled);
+        this.setIntegrationEnabled("proactivity", msg.enabled);
+      }
+      if (msg.quietHoursStart !== undefined && msg.quietHoursEnd !== undefined) {
+        this.proactiveScheduler.setQuietHours(String(msg.quietHoursStart), String(msg.quietHoursEnd));
+      }
+      if (msg.dailySummaryEnabled !== undefined || msg.dailySummaryTime !== undefined) {
+        this.proactiveScheduler.setDailySummary({
+          enabled: msg.dailySummaryEnabled,
+          time: msg.dailySummaryTime,
+        });
+      }
+      if (
+        msg.maxPerHour !== undefined ||
+        msg.maxPerDay !== undefined ||
+        msg.minCooldownMinutes !== undefined
+      ) {
+        this.proactiveScheduler.setLimits({
+          maxPerHour: msg.maxPerHour,
+          maxPerDay: msg.maxPerDay,
+          minCooldownMinutes: msg.minCooldownMinutes,
+        });
+      }
+      return { id, status: "ok", proactivity: this.proactiveScheduler.getStatus() };
+    }
+
+    if (type === "action_journal_list") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("memory") };
+      }
+      const entries = this.db.listActionJournal?.(Math.min(100, Number(msg.limit || 20))) || [];
+      return { id, status: "ok", entries };
+    }
+
+    if (type === "undo_last") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("system") };
+      }
+      const res = this.undoLastAction();
+      return { id, status: res.ok ? "ok" : "error", undone: res.ok, reply: res.reply };
+    }
+
+    if (type === "autonomy_config") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("system") };
+      }
+      if (msg.actionName && msg.level) {
+        const plugin = this.pluginRegistry.get?.(String(msg.actionName).trim());
+        const risk = plugin?.risk || "low";
+        const res = this.autonomyPolicy.setLevel(String(msg.actionName), String(msg.level), risk);
+        if (!res.ok) {
+          return { id, status: "denied", reply: res.reason };
+        }
+        this.db.logAudit?.("autonomy_updated", res);
+      }
+      return { id, status: "ok", autonomy: this.autonomyPolicy.snapshot() };
+    }
+
     if (type === "toggle_integration") {
+      if (msg.actorRole === "guest") {
+        return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("system") };
+      }
       const name = String(msg.name || "");
       if (!this.integrationState.has(name)) {
         return { id, status: "error", reply: `Integração desconhecida: ${name}` };
       }
       const next = !this.isIntegrationEnabled(name);
       this.setIntegrationEnabled(name, next);
+      if (name === "proactivity" && this.proactiveScheduler) {
+        this.proactiveScheduler.setEnabled(next);
+      }
       return {
         id,
         status: "ok",
@@ -212,7 +376,11 @@ export class CommandRouter {
       speakerScore,
     });
 
-    if (!speakerVerified) {
+    const isGuest =
+      !speakerVerified &&
+      (msg.actorRole === "guest" || this.config?.voiceprint?.guest_mode_always === true);
+
+    if (!speakerVerified && !isGuest) {
       const lockedNow = this.security.recordFailure();
       this.db.logExecutedAction({
         commandId,
@@ -230,10 +398,63 @@ export class CommandRouter {
       };
     }
 
+    if (isGuest) {
+      this.db.logAudit?.("guest_command", {
+        commandId,
+        speakerScore,
+        authMethod: String(msg.authMethod || "none"),
+      });
+      return this._handleGuestCommand({ id, commandId, text });
+    }
+
     this.security.recordSuccess();
 
     // 1. Local allowlisted plugins first (100% offline, with PT-BR phonetic fix)
-    const cleanText = fixPhoneticStt(text);
+    let cleanText = fixPhoneticStt(text);
+    if (this._pendingClarification) {
+      const pending = this._pendingClarification;
+      this._pendingClarification = null;
+      if (Date.now() - pending.createdAt <= CLARIFICATION_TTL_MS) {
+        if (isClarificationCancel(cleanText)) {
+          return { id, status: "ok", reply: "Tudo bem, cancelei." };
+        }
+        cleanText = pending.combine(cleanText);
+      }
+    }
+    if (this._pendingMemoryCapture) {
+      this._pendingMemoryCapture = false;
+      const normCapture = normalizeText(cleanText);
+      if (/^(cancelar|cancela|deixa|nao|esquece)$/.test(normCapture)) {
+        return { id, status: "ok", reply: "Tudo bem, não salvei nada." };
+      }
+      const memPlugin = this.pluginRegistry.plugins?.get?.("personal_memory") || this.pluginRegistry.get?.("personal_memory");
+      if (memPlugin) {
+        return this._dispatchPlugin({
+          id,
+          commandId,
+          plugin: memPlugin,
+          args: { mode: "remember", content: cleanText },
+          matchedPhrase: "lembra disso",
+          rawTranscript: cleanText,
+        });
+      }
+    }
+    if (this._pendingForgetAll) {
+      this._pendingForgetAll = false;
+      const normReply = normalizeText(cleanText);
+      const memPlugin = this.pluginRegistry.plugins?.get?.("personal_memory") || this.pluginRegistry.get?.("personal_memory");
+      if (/^(sim|confirmo|confirmar|pode|apaga|apagar|claro|com certeza)\b/.test(normReply) && memPlugin) {
+        return this._dispatchPlugin({
+          id,
+          commandId,
+          plugin: memPlugin,
+          args: { mode: "forget", all: true, confirmAll: true },
+          matchedPhrase: "esquece tudo sobre mim",
+          rawTranscript: cleanText,
+        });
+      }
+      return { id, status: "ok", reply: "Tudo bem, mantive suas memórias salvas." };
+    }
     if (this._pendingSessionRestore) {
       this._pendingSessionRestore = false;
       const normReply = normalizeText(cleanText);
@@ -251,12 +472,33 @@ export class CommandRouter {
         }
       }
     }
+    if (this.proactiveScheduler?.askWhenMissingInfo) {
+      const missing = detectMissingInformation(cleanText);
+      if (missing) {
+        this._pendingClarification = { ...missing, createdAt: Date.now() };
+        this.db.logAudit?.("clarification_asked", { commandId, intent: missing.intent });
+        return {
+          id,
+          status: "needs_info",
+          intent: missing.intent,
+          reply: missing.question,
+        };
+      }
+    }
     const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
     const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
     const normClean = stripWakePrefix(fixPhoneticStt(cleanText));
+    const isDirectLocalPlugin = Boolean(
+      match &&
+        (match.plugin?.name === "personal_memory" ||
+          match.plugin?.name === "proactive_control" ||
+          match.plugin?.name === "action_history" ||
+          match.plugin?.name === "document_search")
+    );
     const isExactOrShortOffline = Boolean(
       match &&
-      (normClean === normalizeText(match.matchedPhrase) ||
+      (isDirectLocalPlugin ||
+        normClean === normalizeText(match.matchedPhrase) ||
         (!canUseGemini && cleanText.length > 0))
     );
     if (isExactOrShortOffline) {
@@ -273,7 +515,16 @@ export class CommandRouter {
     // 2. Free-form online Gemini API (if enabled AND key configured)
     if (canUseGemini) {
       const recentEvents = typeof this.db?.listScheduledEvents === "function" ? this.db.listScheduledEvents("", 6) : [];
-      const companionMemories = typeof this.db?.listCompanionMemories === "function" ? this.db.listCompanionMemories(4) : [];
+      const allPersonalMemories =
+        typeof this.db?.listPersonalMemories === "function"
+          ? this.db.listPersonalMemories({ limit: 100 })
+          : [];
+      const memCfg = this.config?.memory || {};
+      const relevantMemories = selectRelevantMemories(allPersonalMemories, cleanText, {
+        maxItems: Number(memCfg.max_prompt_items ?? 4),
+        maxTotalChars: Number(memCfg.max_prompt_chars ?? 420),
+        minScore: Number(memCfg.min_relevance_score ?? 0.18),
+      });
       const userMood = analyzeUserMood(cleanText, msg?.voiceProsody || null);
       const dailyPersona = getDailyPersonaProfile();
       if (userMood.mood !== "neutral" && typeof this.db?.addCompanionMemory === "function") {
@@ -288,7 +539,8 @@ export class CommandRouter {
         fetchFn: this.fetchFn,
         systemProfile: this.systemProfile,
         history: this.conversationHistory,
-        sessionState: { ...this.sessionState, recentEvents, companionMemories, userMood, dailyPersona },
+        sessionState: { ...this.sessionState, recentEvents, relevantMemories, userMood, dailyPersona },
+        retryOptions: this.geminiRetryOptions,
       });
       if (gem.status === "ok") {
         if (gem.isMulti && Array.isArray(gem.actions) && gem.actions.length > 1) {
@@ -337,7 +589,7 @@ export class CommandRouter {
           suggestedReply: gem.action.reply,
         });
       }
-      if (gem.status === "offline") {
+      if (gem.status === "offline" || gem.status === "rate_limited") {
         if (match) {
           return this._dispatchPlugin({
             id,
@@ -366,7 +618,12 @@ export class CommandRouter {
             suggestedReply: local.action.reply,
           });
         }
-        return { id, status: "offline", reply: gem.reply };
+        return {
+          id,
+          status: gem.status,
+          ...(gem.retryAfterSec ? { retryAfterSec: gem.retryAfterSec } : {}),
+          reply: gem.reply,
+        };
       }
       return { id, status: gem.status === "denied" ? "denied" : "error", reply: gem.reply };
     }
@@ -398,11 +655,34 @@ export class CommandRouter {
   }
 
   async _dispatchPlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript, suggestedReply = "" }) {
+    const autonomyLevel = this.autonomyPolicy.resolve(plugin.name, plugin.risk);
+    if (autonomyLevel === "nunca") {
+      const reply = `Ação "${plugin.name}" bloqueada pelo nível de autonomia "nunca".`;
+      this.db.logExecutedAction({
+        commandId,
+        actionName: plugin.name,
+        riskLevel: plugin.risk,
+        args: args || {},
+        status: "blocked",
+        resultText: reply,
+      });
+      this.db.recordActionJournal?.({
+        commandId,
+        actionName: plugin.name,
+        autonomyLevel: "nunca",
+        riskLevel: plugin.risk,
+        status: "blocked",
+        summary: reply,
+        args: args || {},
+      });
+      return { id, status: "denied", autonomyLevel: "nunca", reply };
+    }
+
     const trustedMedium =
       plugin.risk === "medium" &&
       SESSION_TRUSTABLE_MEDIUM_PLUGINS.has(plugin.name) &&
       this.sessionTrustedPlugins.has(plugin.name);
-    if (plugin.risk === "low" || trustedMedium) {
+    if (autonomyLevel === "livre" || autonomyLevel === "avisa" || trustedMedium) {
       return this._executePlugin({
         id,
         commandId,
@@ -411,6 +691,7 @@ export class CommandRouter {
         matchedPhrase,
         rawTranscript,
         suggestedReply,
+        autonomyLevel,
       });
     }
 
@@ -423,6 +704,7 @@ export class CommandRouter {
       matchedPhrase,
       rawTranscript,
       suggestedReply,
+      autonomyLevel,
       stage: "spoken_confirm",
       challengePhrase: null,
       createdAt: Date.now(),
@@ -438,6 +720,7 @@ export class CommandRouter {
       status: "needs_confirmation",
       requestId,
       risk: plugin.risk,
+      autonomyLevel,
       reply: customConfirm || `Confirma executar ${plugin.description}? Diga sim ou não.`,
     };
   }
@@ -480,7 +763,7 @@ export class CommandRouter {
       return { id, status: "ok", reply: "Ação cancelada." };
     }
 
-    if (pending.plugin.risk === "medium") {
+    if (pending.plugin.risk !== "high") {
       this.pendingRequests.delete(requestId);
       if (SESSION_TRUSTABLE_MEDIUM_PLUGINS.has(pending.plugin.name)) {
         this.sessionTrustedPlugins.add(pending.plugin.name);
@@ -488,8 +771,9 @@ export class CommandRouter {
       return this._executePlugin({ id, ...pending });
     }
 
-    // High risk: require PIN (+ optional random anti-replay challenge phrase)
+    // High risk: require PIN or remote confirmation on paired mobile device (+ optional anti-replay challenge phrase)
     const useChallenge = Boolean(this.config?.security?.challenge_phrase_for_high_risk);
+    const mobileApprovalAvailable = Boolean(this.mobilePwaInfo || this.config?.integrations?.mobile_pwa?.enabled);
     pending.stage = "pin";
     pending.challengePhrase = useChallenge ? generateChallengePhrase() : null;
 
@@ -499,14 +783,325 @@ export class CommandRouter {
       requestId,
       actionSummary: pending.plugin.description,
       challengePhrase: pending.challengePhrase,
-      reply: "Ação de risco alto. Informe seu PIN na janela de confirmação.",
+      mobileApprovalAvailable,
+      reply: mobileApprovalAvailable
+        ? "Ação de risco alto. Informe seu PIN na janela de confirmação ou aprove pelo celular no Ônix Mobile."
+        : "Ação de risco alto. Informe seu PIN na janela de confirmação.",
     };
+  }
+
+  listPendingApprovals(nowMs = Date.now()) {
+    this._cleanupExpiredPending(nowMs);
+    const list = [];
+    for (const [requestId, entry] of this.pendingRequests.entries()) {
+      list.push({
+        requestId,
+        actionName: entry.plugin?.name || "unknown",
+        actionSummary: entry.plugin?.description || entry.plugin?.name || "Ação sensível",
+        risk: entry.plugin?.risk || "high",
+        stage: entry.stage || "spoken_confirm",
+        challengePhrase: entry.challengePhrase || null,
+        createdAt: entry.createdAt,
+        expiresAt: entry.createdAt + this.pendingRequestTtlMs,
+      });
+    }
+    return list;
+  }
+
+  _handlePendingStatus({ id, requestId }) {
+    this._cleanupExpiredPending();
+    if (this.pendingRequests.has(requestId)) {
+      const entry = this.pendingRequests.get(requestId);
+      return { id, status: "pending", stage: entry.stage, requestId };
+    }
+    const resolved = this.resolvedRequests.get(requestId);
+    if (resolved) {
+      return {
+        id,
+        status: "resolved",
+        requestId,
+        resolution: resolved.resolution,
+        via: resolved.via,
+        response: resolved.response,
+      };
+    }
+    return { id, status: "expired", requestId };
+  }
+
+  async _handleMobileApprove({ id, requestId, approved, via = "mobile_pwa", pinOk = null, challengeAnswer = "" }) {
+    const pending = this.pendingRequests.get(requestId);
+    if (!pending) {
+      this._cleanupExpiredPending();
+      const prev = this.resolvedRequests.get(requestId);
+      if (prev) {
+        return { id, status: "ok", alreadyResolved: true, reply: prev.response?.reply || "Solicitação já processada." };
+      }
+      return { id, status: "error", reply: "Solicitação expirada ou inexistente." };
+    }
+    if (this._isPendingExpired(pending)) {
+      this.pendingRequests.delete(requestId);
+      this.db.logAudit?.("pending_request_expired", {
+        requestId,
+        actionName: pending.plugin?.name || "unknown",
+        stage: pending.stage || "pin",
+      });
+      this._cleanupExpiredPending();
+      return { id, status: "error", reply: "Solicitação expirada. Peça o comando novamente." };
+    }
+    this._cleanupExpiredPending(Date.now(), requestId);
+
+    if (!approved) {
+      this.pendingRequests.delete(requestId);
+      this.db.logConfirmation({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        confirmationType: via,
+        confirmed: false,
+      });
+      this.db.logExecutedAction({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        riskLevel: pending.plugin.risk,
+        args: pending.args,
+        status: "cancelled",
+        resultText: `Recusado pelo celular (${via})`,
+      });
+      const cancelledResp = { id, status: "ok", reply: "Ação recusada pelo celular." };
+      this._rememberResolvedRequest(requestId, { resolution: "denied", via, response: cancelledResp });
+      return cancelledResp;
+    }
+
+    const requirePinOnMobile = Boolean(this.config?.security?.require_pin_on_mobile);
+    if (requirePinOnMobile && pinOk !== true) {
+      const lockedNow = this.security.recordFailure();
+      this.db.logConfirmation({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        confirmationType: `${via}+pin`,
+        confirmed: false,
+      });
+      return {
+        id,
+        status: "denied",
+        reply: lockedNow
+          ? "Muitas falhas de PIN no celular. Sistema bloqueado temporariamente."
+          : "PIN obrigatório incorreto na aprovação pelo celular.",
+      };
+    }
+
+    const challengeOk =
+      !pending.challengePhrase ||
+      normalizeText(challengeAnswer) === normalizeText(pending.challengePhrase);
+    if (!challengeOk) {
+      const lockedNow = this.security.recordFailure();
+      this.db.logConfirmation({
+        commandId: pending.commandId,
+        actionName: pending.plugin.name,
+        confirmationType: `${via}+challenge`,
+        confirmed: false,
+      });
+      return {
+        id,
+        status: "denied",
+        reply: lockedNow
+          ? "Muitas falhas de frase-desafio. Sistema bloqueado temporariamente."
+          : "Frase-desafio incorreta na aprovação pelo celular.",
+      };
+    }
+
+    this.pendingRequests.delete(requestId);
+    this.db.logConfirmation({
+      commandId: pending.commandId,
+      actionName: pending.plugin.name,
+      confirmationType: pending.challengePhrase ? `${via}+challenge` : via,
+      confirmed: true,
+    });
+    this.security.recordSuccess();
+    const execResp = await this._executePlugin({ id, ...pending });
+    this._rememberResolvedRequest(requestId, { resolution: "approved", via, response: execResp });
+    return { ...execResp, approvedVia: via };
+  }
+
+  _rememberResolvedRequest(requestId, record) {
+    this.resolvedRequests.set(requestId, { ...record, resolvedAt: Date.now() });
+    if (this.resolvedRequests.size > 50) {
+      const cutoff = Date.now() - this.pendingRequestTtlMs;
+      for (const [k, v] of this.resolvedRequests.entries()) {
+        if (v.resolvedAt < cutoff) this.resolvedRequests.delete(k);
+      }
+    }
+  }
+
+  async _handleGuestCommand({ id, commandId, text }) {
+    const cleanText = fixPhoneticStt(text);
+    const normClean = stripWakePrefix(cleanText);
+
+    const blockedDomain = detectGuestBlockedDomain(normClean);
+    if (blockedDomain) {
+      const reply = buildGuestBlockedReply(blockedDomain);
+      this.db.logAudit?.("guest_action_blocked", { commandId, domain: blockedDomain });
+      this.db.logExecutedAction({
+        commandId,
+        actionName: `guest_blocked_${blockedDomain}`,
+        riskLevel: "low",
+        status: "denied",
+        resultText: reply,
+      });
+      return { id, status: "denied", actorRole: "guest", reply };
+    }
+
+    const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
+    if (match) {
+      const pluginName = match.plugin?.name || "";
+      if (match.plugin?.risk !== "low" || !isPluginAllowedForGuest(pluginName, {})) {
+        const reply = buildGuestBlockedReply(pluginName);
+        this.db.logAudit?.("guest_action_blocked", { commandId, plugin: pluginName });
+        this.db.logExecutedAction({
+          commandId,
+          actionName: pluginName || "guest_blocked",
+          riskLevel: match.plugin?.risk || "low",
+          status: "denied",
+          resultText: reply,
+        });
+        return { id, status: "denied", actorRole: "guest", reply };
+      }
+      const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
+      if (normClean === normalizeText(match.matchedPhrase) || !canUseGemini) {
+        return this._executeGuestPlugin({
+          id,
+          commandId,
+          plugin: match.plugin,
+          args: {},
+          matchedPhrase: match.matchedPhrase,
+          rawTranscript: cleanText,
+        });
+      }
+    }
+
+    const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
+    if (canUseGemini) {
+      const guestRegistry = filterPluginRegistryForGuest(this.pluginRegistry);
+      const gem = await interpretWithGemini({
+        transcript: cleanText,
+        config: {
+          ...this.config,
+          integrations: { ...this.config.integrations, gemini: { ...this.config?.integrations?.gemini, enabled: true } },
+        },
+        pluginRegistry: guestRegistry,
+        egressLogger: this.egressLogger,
+        privacyAuthorized: false,
+        fetchFn: this.fetchFn,
+        systemProfile: null,
+        history: [],
+        sessionState: { guestMode: true, relevantMemories: [], recentEvents: [] },
+        retryOptions: this.geminiRetryOptions,
+      });
+      if (gem.status === "ok") {
+        const targetPlugin = gem.plugin;
+        const targetArgs = gem.action?.args || {};
+        if (!targetPlugin || targetPlugin.risk !== "low" || !isPluginAllowedForGuest(targetPlugin.name, targetArgs)) {
+          const reply = buildGuestBlockedReply(targetPlugin?.name || "");
+          this.db.logAudit?.("guest_action_blocked", { commandId, plugin: targetPlugin?.name || "unknown" });
+          return { id, status: "denied", actorRole: "guest", reply };
+        }
+        return this._executeGuestPlugin({
+          id,
+          commandId,
+          plugin: targetPlugin,
+          args: targetArgs,
+          matchedPhrase: "",
+          rawTranscript: cleanText,
+          suggestedReply: gem.action?.reply || "",
+        });
+      }
+      if (gem.status === "rate_limited") {
+        return {
+          id,
+          status: "rate_limited",
+          actorRole: "guest",
+          ...(gem.retryAfterSec ? { retryAfterSec: gem.retryAfterSec } : {}),
+          reply: gem.reply,
+        };
+      }
+      if (gem.status === "offline" && match && isPluginAllowedForGuest(match.plugin?.name, {})) {
+        return this._executeGuestPlugin({
+          id,
+          commandId,
+          plugin: match.plugin,
+          args: {},
+          matchedPhrase: match.matchedPhrase,
+          rawTranscript: cleanText,
+        });
+      }
+      return { id, status: gem.status === "offline" ? "offline" : "error", actorRole: "guest", reply: gem.reply };
+    }
+
+    return {
+      id,
+      status: "denied",
+      actorRole: "guest",
+      reply: buildGuestBlockedReply("default"),
+    };
+  }
+
+  async _executeGuestPlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript, suggestedReply = "" }) {
+    if (!isPluginAllowedForGuest(plugin.name, args)) {
+      const reply = buildGuestBlockedReply(plugin.name);
+      this.db.logAudit?.("guest_action_blocked", { commandId, plugin: plugin.name });
+      return { id, status: "denied", actorRole: "guest", reply };
+    }
+    const ctx = {
+      config: this.config,
+      rootDir: this.rootDir,
+      db: null, // Guests never receive DB handle
+      security: this.security,
+      egressLogger: this.egressLogger,
+      fetchFn: this.fetchFn,
+      dryRun: this.dryRun,
+      telegramBot: null,
+      systemProfile: null,
+      sessionState: { guestMode: true },
+      scheduleTimer: (seconds, label) => this._scheduleTimer(seconds, label),
+      cancelTimers: () => {},
+      getNextTimerRemainingSec: () => this._getNextTimerRemainingSec(),
+      transcript: normalizeText(rawTranscript),
+      rawTranscript,
+      matchedPhrase,
+      recentGreetings: [],
+      isIntegrationEnabled: () => false,
+      setIntegrationEnabled: () => {},
+    };
+    try {
+      const res = await plugin.execute(args || {}, ctx);
+      const finalReply = String(res?.reply || suggestedReply || "").trim();
+      this.db.logExecutedAction({
+        commandId,
+        actionName: plugin.name,
+        riskLevel: "low",
+        args: args || {},
+        status: res?.status || "ok",
+        resultText: finalReply,
+      });
+      return { id, status: res?.status || "ok", actorRole: "guest", reply: finalReply };
+    } catch (err) {
+      return { id, status: "error", actorRole: "guest", reply: `Erro ao executar ${plugin.name}: ${err.message}` };
+    }
   }
 
   async _handlePinVerify({ id, requestId, confirmed, pinOk, challengeAnswer }) {
     const pending = this.pendingRequests.get(requestId);
     if (!pending) {
       this._cleanupExpiredPending();
+      const resolved = this.resolvedRequests.get(requestId);
+      if (resolved) {
+        return {
+          id,
+          status: resolved.response?.status || "ok",
+          alreadyResolved: true,
+          approvedVia: resolved.via,
+          reply: resolved.response?.reply || "Ação já processada pelo celular.",
+        };
+      }
       return { id, status: "error", reply: "Solicitação de PIN expirada." };
     }
     if (this._isPendingExpired(pending)) {
@@ -569,7 +1164,75 @@ export class CommandRouter {
     return this._executePlugin({ id, ...pending });
   }
 
-  async _executePlugin({ id, commandId, plugin, args, matchedPhrase, rawTranscript, suggestedReply = "" }) {
+  undoLastAction() {
+    const entry = this.db.getLastUndoableAction?.();
+    if (!entry) {
+      return { ok: false, reply: "Não há nenhuma ação recente que possa ser desfeita." };
+    }
+    return performUndo(entry, {
+      db: this.db,
+      cancelTimers: () => this._cancelTimers(),
+      proactiveScheduler: this.proactiveScheduler,
+      setIntegrationEnabled: (name, enabled) => this.setIntegrationEnabled(name, enabled),
+    });
+  }
+
+  _buildUndoDescriptor(pluginName, args, res, prevProactiveEnabled) {
+    if (res?.undo && typeof res.undo === "object" && res.undo.type) {
+      return { undoType: String(res.undo.type), undoPayload: res.undo.payload || {} };
+    }
+    if (pluginName === "personal_memory") {
+      if (res?.memory?.id) {
+        return {
+          undoType: "memory_remember",
+          undoPayload: { memoryId: res.memory.id, content: res.memory.content, category: res.memory.category },
+        };
+      }
+      if (Array.isArray(res?.deleted) && res.deleted.length > 0) {
+        return {
+          undoType: "memory_forget",
+          undoPayload: { deleted: res.deleted },
+        };
+      }
+    }
+    if (pluginName === "notes" && res?.noteId) {
+      return {
+        undoType: "note_add",
+        undoPayload: { noteId: res.noteId, content: res.content || args?.content || "" },
+      };
+    }
+    if (pluginName === "timer" && res?.status === "ok" && !/\b(cancelar|parar)\b/i.test(String(res?.reply || ""))) {
+      return { undoType: "timer_start", undoPayload: {} };
+    }
+    if (pluginName === "proactive_control" && typeof prevProactiveEnabled === "boolean") {
+      if (this.proactiveScheduler && this.proactiveScheduler.enabled !== prevProactiveEnabled) {
+        return {
+          undoType: "proactivity_toggle",
+          undoPayload: { previousEnabled: prevProactiveEnabled },
+        };
+      }
+    }
+    if (pluginName === "desktop_file" && res?.filePath) {
+      return {
+        undoType: "file_create",
+        undoPayload: { filePath: res.filePath },
+      };
+    }
+    return { undoType: "", undoPayload: {} };
+  }
+
+  async _executePlugin({
+    id,
+    commandId,
+    plugin,
+    args,
+    matchedPhrase,
+    rawTranscript,
+    suggestedReply = "",
+    autonomyLevel = null,
+  }) {
+    const resolvedAutonomy = autonomyLevel || this.autonomyPolicy.resolve(plugin.name, plugin.risk);
+    const prevProactiveEnabled = this.proactiveScheduler?.enabled;
     const ctx = {
       config: this.config,
       rootDir: this.rootDir,
@@ -581,6 +1244,15 @@ export class CommandRouter {
       telegramBot: this.telegramBot,
       systemProfile: this.systemProfile,
       sessionState: this.sessionState,
+      proactiveScheduler: this.proactiveScheduler,
+      undoLastAction: () => this.undoLastAction(),
+      setAutonomyLevel: (actionName, level) => {
+        const target = this.pluginRegistry.get?.(String(actionName).trim());
+        const res = this.autonomyPolicy.setLevel(actionName, level, target?.risk || "low");
+        if (res.ok) this.db.logAudit?.("autonomy_updated", res);
+        return res;
+      },
+      getAutonomySnapshot: () => this.autonomyPolicy.snapshot(),
       scheduleTimer: (seconds, label) => this._scheduleTimer(seconds, label),
       cancelTimers: () => this._cancelTimers(),
       getNextTimerRemainingSec: () => this._getNextTimerRemainingSec(),
@@ -594,6 +1266,11 @@ export class CommandRouter {
 
     try {
       const res = await plugin.execute(args || {}, ctx);
+      if (res?.memoryAction === "await_remember_content") {
+        this._pendingMemoryCapture = true;
+      } else if (res?.memoryAction === "await_forget_all_confirm") {
+        this._pendingForgetAll = true;
+      }
       if (!this.dryRun && (res?.url || args?.url)) {
         recordWorkspaceItem(this.rootDir, {
           url: String(res?.url || args?.url || ""),
@@ -646,6 +1323,25 @@ export class CommandRouter {
         status: res.status || "ok",
         resultText: finalReply,
       });
+      if (plugin.name !== "action_history") {
+        const { undoType, undoPayload } = this._buildUndoDescriptor(
+          plugin.name,
+          args || {},
+          res,
+          prevProactiveEnabled
+        );
+        this.db.recordActionJournal?.({
+          commandId,
+          actionName: plugin.name,
+          autonomyLevel: resolvedAutonomy,
+          riskLevel: plugin.risk,
+          status: res.status || "ok",
+          summary: finalReply,
+          args: args || {},
+          undoType,
+          undoPayload,
+        });
+      }
       if (rawTranscript && finalReply) {
         this.conversationHistory.push({ role: "user", text: rawTranscript });
         this.conversationHistory.push({ role: "model", text: finalReply });
@@ -653,9 +1349,15 @@ export class CommandRouter {
           this.conversationHistory = this.conversationHistory.slice(-10);
         }
       }
+      const autonomyNotice =
+        resolvedAutonomy === "avisa"
+          ? `Aviso de autonomia: executei "${plugin.name}".`
+          : "";
       return {
         id,
         status: res.status || "ok",
+        autonomyLevel: resolvedAutonomy,
+        ...(autonomyNotice ? { autonomyNotice } : {}),
         reply: finalReply,
         ...(res.controlAction ? { controlAction: res.controlAction } : {}),
       };

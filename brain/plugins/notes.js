@@ -48,8 +48,8 @@ export default {
       if (!content) {
         return { status: "error", reply: "Diga o que você quer que eu anote." };
       }
-      ctx.db.addNote(content);
-      return { status: "ok", reply: `Anotado: ${content}.` };
+      const noteId = ctx.db.addNote(content);
+      return { status: "ok", noteId, content, reply: `Anotado: ${content}.` };
     }
 
     const query =

@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import time
 import wave
 from collections.abc import Callable
 from typing import Any
@@ -127,6 +128,9 @@ class GeminiSTTEngine:
         custom_vocab: list[str] | None = None,
         client_factory: Callable[..., Any] | None = None,
         timeout_sec: float = 12.0,
+        rate_limit_retries: int = 1,
+        rate_limit_delay_sec: float = 0.8,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._explicit_api_key = api_key
         self.vault = vault
@@ -152,6 +156,10 @@ class GeminiSTTEngine:
         )
         self._client_factory = client_factory
         self.timeout_sec = float(timeout_sec)
+        self.rate_limit_retries = max(0, int(rate_limit_retries))
+        self.rate_limit_delay_sec = max(0.0, float(rate_limit_delay_sec))
+        self._sleep = sleep_fn
+        self.last_rate_limited: bool = False
         self._client: Any = None
         self._cached_model: str | None = None
         self._discovered_models: list[str] | None = None
@@ -281,30 +289,46 @@ class GeminiSTTEngine:
             logger.warning("[GEMINI_STT] Falha ao preparar requisição: %s", exc)
             return TranscriptionResult(text="", confidence=0.0, is_final=True)
 
+        self.last_rate_limited = False
         tried: set[str] = set()
         for discover_step in (False, True):
             for model_name in self._candidate_models(client, discover=discover_step)[:5]:
                 if model_name in tried:
                     continue
                 tried.add(model_name)
-                try:
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=[part, prompt],
-                        config=cfg,
-                    )
-                    cleaned = _clean_transcript(_extract_response_text(resp))
-                    self._cached_model = model_name
-                    if not cleaned:
+                for attempt in range(self.rate_limit_retries + 1):
+                    try:
+                        resp = client.models.generate_content(
+                            model=model_name,
+                            contents=[part, prompt],
+                            config=cfg,
+                        )
+                        cleaned = _clean_transcript(_extract_response_text(resp))
+                        self._cached_model = model_name
+                        self.last_rate_limited = False
+                        if not cleaned:
+                            return TranscriptionResult(text="", confidence=0.0, is_final=True)
+                        return TranscriptionResult(text=cleaned, confidence=0.94, is_final=True)
+                    except Exception as exc:
+                        msg = str(exc)
+                        is_rate_limit = "429" in msg or "RESOURCE_EXHAUSTED" in msg
+                        if is_rate_limit:
+                            self.last_rate_limited = True
+                            if attempt < self.rate_limit_retries:
+                                delay = self.rate_limit_delay_sec * (2**attempt)
+                                logger.warning(
+                                    "[GEMINI_STT] Limite 429 em %s; aguardando %.1fs antes de tentar novamente.",
+                                    model_name,
+                                    delay,
+                                )
+                                if delay > 0:
+                                    self._sleep(delay)
+                                continue
+                        logger.warning("[GEMINI_STT] Modelo %s falhou: %s", model_name, msg[:160])
+                        if any(code in msg for code in ("400", "404", "429", "500", "503", "NOT_FOUND", "RESOURCE_EXHAUSTED")):
+                            if self._cached_model == model_name:
+                                self._cached_model = None
+                            break
                         return TranscriptionResult(text="", confidence=0.0, is_final=True)
-                    return TranscriptionResult(text=cleaned, confidence=0.94, is_final=True)
-                except Exception as exc:
-                    msg = str(exc)
-                    logger.warning("[GEMINI_STT] Modelo %s falhou: %s", model_name, msg[:160])
-                    if any(code in msg for code in ("400", "404", "429", "500", "503", "NOT_FOUND", "RESOURCE_EXHAUSTED")):
-                        if self._cached_model == model_name:
-                            self._cached_model = None
-                        continue
-                    return TranscriptionResult(text="", confidence=0.0, is_final=True)
 
         return TranscriptionResult(text="", confidence=0.0, is_final=True)

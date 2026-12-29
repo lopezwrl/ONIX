@@ -138,6 +138,84 @@ O relatório detalhado fica salvo em `logs/doctor.log`.
 
 ---
 
+## Memória Pessoal Criptografada (Fase 1)
+
+O Ônix armazena memórias pessoais localmente no banco **SQLCipher** (`data/assistant.db`, fora do Git), separadas em 4 categorias: **preferências**, **rotina**, **projetos** e **pessoas**.
+
+### Comandos suportados (100% locais)
+- **Salvar memória**:
+  - *"Ônix, lembra disso: eu prefiro café sem açúcar"*
+  - *"Ônix, lembra que meu projeto principal é o ONIX"*
+  - Ou em dois passos: fale *"Ônix, lembra disso"* e, quando ele perguntar, diga o que quer guardar.
+- **Consultar o que ele sabe**:
+  - *"Ônix, o que você sabe sobre mim?"*
+  - *"Ônix, o que você sabe sobre meus projetos?"* / *"sobre minha rotina?"*
+- **Esquecer memória**:
+  - *"Ônix, esquece isso"* (apaga a última memória salva/consultada na sessão)
+  - *"Ônix, esquece que eu prefiro café sem açúcar"* (remove por assunto)
+  - *"Ônix, esquece tudo sobre mim"* (pede confirmação explícita antes de apagar tudo)
+
+### Privacidade: o que é enviado ao Gemini
+- **Nunca salvo na memória comum:** textos com padrão de senha, PIN, chave de API, token ou cartão são recusados (use o cofre do sistema).
+- **Filtro por relevância:** antes de chamar a API do Gemini, o `memory_retriever.js` seleciona **apenas** as memórias ligadas ao pedido atual (padrão: no máximo 4 itens e 420 caracteres em `config/default.json`). Perguntas neutras (ex.: *"que horas são?"* ou *"o que é fotossíntese?"*) enviam **0 memórias**.
+- **Auditoria de saída:** toda chamada ao Gemini registra em `data/egress_log.jsonl` quantas memórias e de quais categorias foram enviadas (`memoriesSent=...`).
+- **Limite da API (HTTP 429):** quando o Gemini retorna erro 429, o Ônix respeita o cabeçalho `Retry-After` (ou aplica espera exponencial com nova tentativa), tenta modelo alternativo e, se a cota continuar esgotada, informa claramente por voz/chat para aguardar alguns segundos ou usar comandos locais.
+
+---
+
+## Reconhecimento do Dono, Modo Visitante e Aprovação no Celular (Fase 2)
+
+- **Identificação por voz (Sherpa-ONNX `2.0.3`, licença Apache-2.0):**
+  - Roda 100% local em CPU (Windows, macOS e Linux) com o modelo ONNX `3dspeaker_eres2net`.
+  - Guarda centróide + amostras individuais criptografados em **AES-GCM** em `data/voiceprint.enc` (fora do Git; chave no cofre do SO) e rejeita áudios curtos ou silenciosos.
+  - Para cadastrar sua voz e PIN: `.\python\.venv\Scripts\python.exe scripts\enroll_voice.py` (ou `./python/.venv/bin/python scripts/enroll_voice.py` no macOS/Linux) e ative a trava de voz no menu da bolinha ou com `"enforce_verification": true` em `config/default.json`.
+- **Reconhecimento facial opcional (OpenCV Zoo — YuNet + SFace, licenças MIT/Apache-2.0):**
+  - Desativado por padrão (`face_id.enabled: false` em `config/default.json`). Se ativado (com `opencv-python` e os modelos `.onnx` em `models/face/`), serve como alternativa local quando a voz estiver alterada/com ruído.
+  - Embeddings faciais ficam apenas em `data/faceprint.enc` (AES-GCM, fora do Git). Nenhuma foto ou embedding de voz/rosto é enviada ao Gemini.
+- **Modo Visitante (`guest_mode_on_unrecognized: true`):**
+  - Quando a trava está ativa e quem fala não é reconhecido, o Ônix entra em **modo visitante**: responde perguntas gerais, horas, cálculos, clima e curiosidades, mas **bloqueia** memória pessoal, e-mail, agenda, arquivos, pastas, apps e ações do sistema.
+  - **O que vai ao Gemini no modo visitante:** apenas a pergunta atual e plugins públicos — **0 memórias**, **0 eventos da agenda** e **0 histórico do dono** (`role=guest, memoriesSent=0` em `data/egress_log.jsonl`).
+- **Ações sensíveis — PIN ou confirmação no celular:**
+  - Ações de risco alto exigem confirmação por voz seguida de **PIN local** ou **aprovação no celular** via Ônix Mobile (`GET /api/pending` e `POST /api/approve` protegidos por `X-Mobile-Token`). Se você aprovar pelo celular, o PC reconhece a aprovação automaticamente.
+
+---
+
+## Proatividade Controlada (Fase 3)
+
+Configurada na seção `"proactivity"` de `config/default.json` e controlável por voz (apenas pelo dono):
+
+- **Perguntar quando faltar informação:** comandos incompletos como *"marcar timer"*, *"marcar compromisso"*, *"enviar e-mail"*, *"mandar mensagem"* ou *"anotar"* fazem o Ônix perguntar o que falta (`status: "needs_info"`) e manter a escuta aberta; dizer *"cancelar"* aborta sem executar nada.
+- **Avisos de compromissos:** verifica compromissos locais (SQLCipher) e da Google Agenda (se conectada) e avisa automaticamente com antecedência configurável (`event_reminder_lead_minutes: 15`), uma única vez por evento.
+- **Resumo diário automático:** dispara 1x por dia na janela de `daily_summary_time` (padrão `08:30`), reaproveitando o resumo de agenda, notas locais e e-mails.
+- **Horário de silêncio e limite de interrupções:** nenhuma interrupção proativa dispara dentro do `quiet_hours` (padrão `22:00` às `07:30`), durante o cooldown (`min_cooldown_minutes: 15`) ou acima dos limites (`max_interruptions_per_hour: 2`, `max_interruptions_per_day: 6`).
+- **Opção de desligar e comandos locais:**
+  - *"Ônix, desligar proatividade"* / *"ligar proatividade"*
+  - *"Ônix, horário de silêncio das 22 às 7"*
+  - *"Ônix, resumo diário às 9 horas"* / *"desligar resumo diário"*
+  - *"Ônix, limite de 4 interrupções por dia"*
+  - *"Ônix, status da proatividade"*
+- **Privacidade:** lembretes de eventos locais rodam 100% offline. Se o resumo diário automático usar o Gemini para polir a fala, apenas o resumo do dia (agenda, notas e até 5 assuntos de e-mail) é enviado e registrado em `data/egress_log.jsonl`.
+
+---
+
+## Autonomia, Desfazer e Registro de Ações (Fase 4)
+
+Integrado ao `python/security/guardrails.py` (Python) e espelhado no cérebro Node.js (`brain/src/autonomy_policy.js`, `brain/src/undo_manager.js` e tabela `action_journal` no SQLCipher):
+
+- **4 níveis de autonomia** configuráveis em `config/default.json` (seção `"autonomy"`):
+  - **`livre`**: executa diretamente e registra no diário de ações.
+  - **`avisa`**: executa, emite aviso transparente (`on_notify` / `autonomyNotice`) e registra no diário.
+  - **`confirma`**: exige confirmação explícita antes de executar (e PIN/celular nas ações de alto risco).
+  - **`nunca`**: bloqueia sempre e registra como `blocked`.
+- **Proteção inalterável:** você pode endurecer qualquer ação segura (ex.: colocar `open_app` em `confirma` ou `weather` em `nunca`), mas **nunca** enfraquecer ações proibidas (sempre `nunca`) nem rebaixar ações sensíveis abaixo de `confirma`.
+- **Desfazer e registro de ações (100% locais; bloqueados no modo visitante):**
+  - *"Ônix, desfaz isso"* / *"desfazer"*: desfaz a última ação reversível (memória salva/esquecida, nota criada, timer, alternância de proatividade, evento local ou arquivo `.txt` criado).
+  - *"Ônix, o que você fez?"* / *"registro de ações"*: lista as últimas ações com nível de autonomia e status (`ok`, `blocked`, `desfeita`).
+  - *"Ônix, nível de autonomia"* / *"autonomia de notes em confirma"*: consulta ou endurece o nível de autonomia por voz.
+- **Privacidade:** o diário de ações (`action_journal` em SQLCipher e `logs/actions_audit.jsonl` com redação de segredos) permanece 100% local e fora do Git — nada desse registro é enviado ao Gemini.
+
+---
+
 ## Como Adicionar Novas Skills (`python/skills/`)
 
 As skills ficam em `python/skills/`. O `SkillRegistry` descobre automaticamente qualquer arquivo `*.py` novo na pasta (ignorando `__init__.py`, `base.py` e `runner.py`) — **você não precisa editar nenhum arquivo central**.
@@ -166,6 +244,9 @@ class SaudacaoSkill(Skill):
 - `media_youtube.py`: abre YouTube/YouTube Music, pesquisa e inicia reprodução.
 - `screen_vision.py`: delega tarefas visuais na tela ao `ComputerUseAgent`.
 - `system_info.py`: informa data/hora atual e resumo do sistema via `OSAdapter`.
+- `calendar_skill.py` (**Fase 5A — Agenda**): consulta, cria e cancela compromissos na Google Agenda ou na agenda local criptografada (SQLCipher), com suporte a `"desfaz isso"`, confirmação de autonomia e bloqueio no modo visitante.
+- `email_skill.py` (**Fase 5B — E-mail**): leitura, busca, rascunho criptografado no SQLCipher (com `"desfaz isso"`) e envio OAuth protegido por confirmação explícita + PIN/celular, com isolamento contra *prompt injection* em assuntos/trechos externos e bloqueio no modo visitante.
+- `document_search.py` (**Fase 5C — Busca em documentos**): pesquisa 100% local dentro das pastas autorizadas (`security.allowlisted_folders` / `documents.search_dirs` ou `Documentos`) em `.txt`, `.md`, `.csv`, `.json`, `.docx` e `.pdf`, ignorando `.env`/chaves/pastas ocultas, redigindo segredos, isolando *prompt injection* e sem enviar arquivos ao Gemini (bloqueada no modo visitante).
 
 ---
 

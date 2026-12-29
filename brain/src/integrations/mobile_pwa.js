@@ -36,12 +36,68 @@ const MOBILE_HTML = `<!doctype html>
     </div>
     <input id="cmd" type="text" placeholder="Digite um comando para o Ônix..." />
     <button onclick="sendCmd()">Enviar comando</button>
+    <div id="pendingBox" style="margin-bottom:10px;display:none;background:#1e293b;border-radius:10px;padding:10px;border:1px solid #38bdf8;">
+      <strong style="display:block;margin-bottom:6px;">Aprovações pendentes no PC</strong>
+      <div id="pendingList"></div>
+    </div>
     <div id="log">Pronto. Cole seu token acima e envie um comando.</div>
   </main>
   <script>
     const tokEl = document.getElementById('token');
     tokEl.value = localStorage.getItem('onix_mobile_token') || new URLSearchParams(location.search).get('token') || '';
-    tokEl.addEventListener('change', () => localStorage.setItem('onix_mobile_token', tokEl.value.trim()));
+    tokEl.addEventListener('change', () => { localStorage.setItem('onix_mobile_token', tokEl.value.trim()); refreshPending(); });
+    async function refreshPending() {
+      const token = tokEl.value.trim();
+      if (!token) return;
+      try {
+        const res = await fetch('/api/pending', { headers: { 'X-Mobile-Token': token } });
+        if (!res.ok) return;
+        const data = await res.json();
+        const box = document.getElementById('pendingBox');
+        const list = document.getElementById('pendingList');
+        const items = Array.isArray(data.pending) ? data.pending : [];
+        if (!items.length) { box.style.display = 'none'; list.innerHTML = ''; return; }
+        box.style.display = 'block';
+        list.innerHTML = '';
+        for (const item of items) {
+          const row = document.createElement('div');
+          row.style.marginBottom = '8px';
+          const txt = document.createElement('div');
+          txt.textContent = item.actionSummary + ' (' + item.risk + ')';
+          txt.style.marginBottom = '4px';
+          const okBtn = document.createElement('button');
+          okBtn.textContent = 'Aprovar no celular';
+          okBtn.style.background = '#22c55e';
+          okBtn.onclick = () => approvePending(item, true);
+          const noBtn = document.createElement('button');
+          noBtn.textContent = 'Recusar';
+          noBtn.style.background = '#ef4444';
+          noBtn.style.color = '#fff';
+          noBtn.onclick = () => approvePending(item, false);
+          row.append(txt, okBtn, noBtn);
+          list.appendChild(row);
+        }
+      } catch {}
+    }
+    async function approvePending(item, approved) {
+      const token = tokEl.value.trim();
+      let challengeAnswer = '';
+      if (approved && item.challengePhrase) {
+        const ans = prompt('Digite exatamente a frase-desafio: ' + item.challengePhrase);
+        if (ans === null) return;
+        challengeAnswer = ans;
+      }
+      const res = await fetch('/api/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Mobile-Token': token },
+        body: JSON.stringify({ requestId: item.requestId, approved, challengeAnswer })
+      });
+      const data = await res.json();
+      document.getElementById('log').textContent = data.reply || JSON.stringify(data);
+      refreshPending();
+    }
+    setInterval(refreshPending, 3000);
+    refreshPending();
     async function sendCmd(preset) {
       const token = tokEl.value.trim();
       localStorage.setItem('onix_mobile_token', token);
@@ -182,6 +238,16 @@ export class MobilePwaServer {
       return;
     }
 
+    if (req.method === "GET" && urlPath === "/api/pending") {
+      const resp = await this.router.handleMessage({
+        id: `pwa-pending-${Date.now()}`,
+        type: "pending_list",
+      });
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(resp));
+      return;
+    }
+
     if (req.method !== "POST") {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "error", reply: "Rota não encontrada." }));
@@ -206,6 +272,22 @@ export class MobilePwaServer {
           type: "confirm",
           requestId: body.requestId,
           confirmed: Boolean(body.confirmed),
+        });
+      } else if (urlPath === "/api/approve") {
+        const hasPin = body.pin !== undefined && body.pin !== null && String(body.pin).trim() !== "";
+        const pinOk = hasPin
+          ? typeof this.router.verifyRemotePin === "function"
+            ? this.router.verifyRemotePin(String(body.pin))
+            : false
+          : undefined;
+        resp = await this.router.handleMessage({
+          id: `pwa-${Date.now()}`,
+          type: "mobile_approve",
+          requestId: body.requestId,
+          approved: Boolean(body.approved),
+          via: "mobile_pwa",
+          pinOk,
+          challengeAnswer: String(body.challengeAnswer || ""),
         });
       } else if (urlPath === "/api/pin") {
         const pinOk =

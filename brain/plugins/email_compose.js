@@ -37,12 +37,17 @@ export default {
       `&su=${encodeURIComponent(subject)}` +
       `&body=${encodeURIComponent(body)}`;
 
+    const draftId = ctx.db?.addEmailDraft?.({ to, subject, body }) || null;
+    const undo = draftId ? { type: "email_draft_add", payload: { draftId, subject } } : undefined;
+
     if (ctx.dryRun) {
-      return { status: "ok", reply: `Rascunho de e-mail '${subject}' pronto no Gmail.`, url };
+      return { status: "ok", draftId, undo, reply: `Rascunho de e-mail '${subject}' pronto no Gmail.`, url };
     }
     openUrlInBrowser(url, ctx);
     return {
       status: "ok",
+      draftId,
+      undo,
       reply: `E-mail com assunto "${subject}" redigido e aberto no Gmail para você revisar e enviar.`,
       url,
     };

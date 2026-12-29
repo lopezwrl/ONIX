@@ -1,4 +1,10 @@
 import { validateStructuredAction } from "../schema.js";
+import { formatMemoriesForPrompt } from "../memory_retriever.js";
+import {
+  buildRateLimitUserMessage,
+  executeWithRateLimitRetry,
+  parseRetryAfterMs,
+} from "../rate_limit.js";
 
 let cachedResolvedModel = null;
 let cachedCatalog = null;
@@ -93,6 +99,7 @@ export async function interpretWithGemini({
   systemProfile = null,
   history = [],
   sessionState = null,
+  retryOptions = {},
 }) {
   const gemCfg = config?.integrations?.gemini || {};
   if (gemCfg.enabled === false) {
@@ -112,33 +119,52 @@ export async function interpretWithGemini({
     parametersSchema: p.parametersSchema || { type: "object", properties: {} },
   }));
 
+  const isGuestMode = Boolean(sessionState?.guestMode);
   const profile = config?.profile || {};
   const assistantName = profile.assistant_name || config?.stt?.assistant_name || "Ônix";
   const ownerName = profile.owner_name || "Loreny";
   const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
-  const installedNames = Object.keys(systemProfile?.installedApps || {}).slice(0, 40);
+  const installedNames = isGuestMode ? [] : Object.keys(systemProfile?.installedApps || {}).slice(0, 40);
   const stateParts = [];
-  if (sessionState?.currentMedia) stateParts.push(`Mídia atual: ${sessionState.currentMedia}`);
-  if (sessionState?.openSites?.length) stateParts.push(`Sites abertos: ${sessionState.openSites.slice(-4).join(", ")}`);
-  if (sessionState?.openApps?.length) stateParts.push(`Apps abertos: ${sessionState.openApps.slice(-4).join(", ")}`);
-  if (sessionState?.recentEvents?.length) {
-    const evList = sessionState.recentEvents.slice(0, 5).map((ev) => `${ev.summary} (${ev.when_label || ev.start_iso?.slice(0, 10) || "agendado"})`);
-    stateParts.push(`Compromissos recentes agendados por você: ${evList.join("; ")}`);
-  }
-  if (sessionState?.dailyPersona?.summary) {
-    stateParts.push(`Personalidade do dia: ${sessionState.dailyPersona.summary}`);
-  }
-  if (sessionState?.userMood?.styleHint) {
-    stateParts.push(`Estado emocional percebido: ${sessionState.userMood.styleHint}`);
-  }
-  if (sessionState?.companionMemories?.length) {
-    const memList = sessionState.companionMemories.slice(0, 3).map((m) => `[${m.mood}] ${m.summary.slice(0, 70)}`);
-    stateParts.push(`Memórias recentes da usuária: ${memList.join("; ")}`);
+  let memCtx = { text: "", count: 0, categories: [], ids: [] };
+  if (isGuestMode) {
+    stateParts.push("MODO VISITANTE ATIVO: a pessoa falando NÃO foi reconhecida como dona. Não revele memórias pessoais, e-mails, agenda, arquivos ou dados privados.");
+  } else {
+    if (sessionState?.currentMedia) stateParts.push(`Mídia atual: ${sessionState.currentMedia}`);
+    if (sessionState?.openSites?.length) stateParts.push(`Sites abertos: ${sessionState.openSites.slice(-4).join(", ")}`);
+    if (sessionState?.openApps?.length) stateParts.push(`Apps abertos: ${sessionState.openApps.slice(-4).join(", ")}`);
+    if (sessionState?.recentEvents?.length) {
+      const evList = sessionState.recentEvents.slice(0, 5).map((ev) => `${ev.summary} (${ev.when_label || ev.start_iso?.slice(0, 10) || "agendado"})`);
+      stateParts.push(`Compromissos recentes agendados por você: ${evList.join("; ")}`);
+    }
+    if (sessionState?.dailyPersona?.summary) {
+      stateParts.push(`Personalidade do dia: ${sessionState.dailyPersona.summary}`);
+    }
+    if (sessionState?.userMood?.styleHint) {
+      stateParts.push(`Estado emocional percebido: ${sessionState.userMood.styleHint}`);
+    }
+    memCtx = formatMemoriesForPrompt(sessionState?.relevantMemories || []);
+    if (memCtx.count > 0) {
+      stateParts.push(`Memórias relevantes da usuária: ${memCtx.text}`);
+    }
   }
   const stateLine = stateParts.length ? `Estado atual da sessão: ${stateParts.join(" | ")}.` : "";
 
-  const systemPrompt = [
-    `Você é ${assistantName}, o assistente pessoal estilo Jarvis criado pela sua desenvolvedora ${ownerName} (GitHub: ${ghRepo}, criado em ${profile.created_date || "2026-12-06"}).`,
+  const systemPrompt = isGuestMode
+    ? [
+        `Você é ${assistantName}, assistente pessoal operando em MODO VISITANTE.`,
+        "MODO VISITANTE ATIVO: a pessoa falando NÃO foi reconhecida como dona.",
+        "Regras obrigatórias de segurança no modo visitante:",
+        "- Nunca revele memórias pessoais, e-mails, agenda, arquivos, pastas, aplicativos ou histórico do dono.",
+        "- Se pedirem qualquer ação privada ou restrita, responda educadamente usando pluginName='answer' avisando que o modo visitante só permite perguntas gerais, horas, cálculos, clima e curiosidades.",
+        "- Responda em português claro e conciso.",
+        'Responda EXCLUSIVAMENTE com JSON válido: {"pluginName":"<nome_do_plugin>","args":{},"reply":"<resposta em português>"}',
+        'Para perguntas gerais ou conversa, use pluginName="answer" com args={"text":"..."}.',
+        "Use apenas plugins da lista abaixo. Não inclua markdown.",
+        `Plugins disponíveis: ${JSON.stringify(pluginCatalog)}`,
+      ].join("\n")
+    : [
+        `Você é ${assistantName}, o assistente pessoal estilo Jarvis criado pela sua desenvolvedora ${ownerName} (GitHub: ${ghRepo}, criado em ${profile.created_date || "2026-12-06"}).`,
     `Reconheça ${ownerName} como sua criadora/desenvolvedora (pode chamá-la de "${ownerName}", "senhora" ou "minha desenvolvedora" naturalmente).`,
     "Sua personalidade é empática, atenciosa, acolhedora e proativa: varie suas respostas naturalmente sem seguir padrões robóticos repetitivos, pergunte como ela está quando couber e responda em português humano e conciso.",
     "Se perguntarem quem é Nicoly (ou Nicole), responda exatamente: \"Nicoly é quem manda em todos nós.\"",
@@ -169,6 +195,10 @@ export async function interpretWithGemini({
     "- Se a usuária pedir para ajustar o ritmo contínuo da sua voz ('fale mais devagar', 'fale mais pausadamente', 'fale mais lento', 'fale normal', 'fale mais rápido'), use pluginName='voice_style' com mode='slower', 'very_slow', 'normal' ou 'faster'.",
     "- Para curiosidades do dia ou pesquisa rápida na Wikipédia em português ('curiosidade', 'pesquisa na wikipédia sobre...'), use pluginName='companion_knowledge' com mode='curiosity' ou 'wikipedia'. Para salvar, revisar ou concluir temas de estudo ('quero estudar...', 'o que tenho para estudar', 'revisar estudos'), use pluginName='companion_knowledge' com mode='study_add', 'study_review' ou 'study_done'.",
     "- Para dúvidas técnicas sobre a estrutura ou arquivos dos projetos/código ('mapa do projeto', 'onde fica no código...', 'estrutura do projeto'), use pluginName='repo_context' com args={query:'<tema>'}. Para conversas pessoais, desabafos ou papo de amigo, use pluginName='answer' com empatia, personalidade própria do dia e cuidado genuíno com os sentimentos dela.",
+    "- Para guardar, consultar ou apagar fatos pessoais (preferências, rotina, projetos ou pessoas — ex.: 'lembra disso...', 'o que você sabe sobre mim?', 'esquece isso...'), use pluginName='personal_memory' com mode='remember'|'list'|'forget', category='preference'|'routine'|'project'|'person' e content/query.",
+    "- Para ligar/desligar proatividade, configurar horário de silêncio, resumo diário ou limite de interrupções ('desligar proatividade', 'horário de silêncio das 22 às 7', 'resumo diário às 9h'), use pluginName='proactive_control'.",
+    "- Para desfazer a última ação reversível ('desfaz isso'), ver o registro de ações ('o que você fez?') ou consultar/alterar níveis de autonomia ('livre', 'avisa', 'confirma', 'nunca'), use pluginName='action_history'.",
+    "- Para procurar termos em documentos locais do usuário ('buscar nos documentos sobre...', 'procurar documento...'), use pluginName='document_search' com args={query:'<termo>'}.",
     "- Nunca use palavras soltas da frase ('Poderia', 'Coloque', 'Preciso', 'alguma', 'música', 'escutar') como parâmetro args.query. Só preencha args.query se houver nome real de música ou artista; caso contrário, use args={site:'youtube music'} sem query.",
     "- Para ações (não 'answer'), não invente detalhes nem afirme que já terminou antes da execução real; o sistema falará o resultado real retornado pela ferramenta.",
     "Responda EXCLUSIVAMENTE com JSON válido (ação única ou lista de até 4 ações para pedidos compostos):",
@@ -202,7 +232,7 @@ export async function interpretWithGemini({
       destination: url,
       category: "gemini_api",
       byteCount: Buffer.byteLength(bodyStr, "utf8"),
-      summary: `Interpretação de comando (${transcript.length} chars, model=${targetModel})`,
+      summary: `Interpretação de comando (${transcript.length} chars, model=${targetModel}, role=${isGuestMode ? "guest" : "owner"}, memoriesSent=${memCtx.count}${memCtx.categories.length ? ` [${memCtx.categories.join(",")}]` : ""})`,
       authorizedByVoice: privacyAuthorized,
     });
     return fetchFn(url, {
@@ -227,13 +257,15 @@ export async function interpretWithGemini({
     }
 
     const tried = new Set();
+    const rateLimitedModels = [];
     let res = null;
     let activeModel = initialList[0];
     let lastNetworkErr = null;
+    let sawRateLimit = false;
+    let lastRetryAfterMs = 0;
 
-    const tryModel = async (targetModel) => {
-      if (!targetModel || tried.has(targetModel)) return null;
-      tried.add(targetModel);
+    const tryModelOnce = async (targetModel) => {
+      if (!targetModel) return null;
       activeModel = targetModel;
       try {
         let r = await callGenerate(targetModel, true);
@@ -241,12 +273,26 @@ export async function interpretWithGemini({
           const plain = await callGenerate(targetModel, false);
           if (plain.ok) r = plain;
         }
+        if (r && r.status === 429) {
+          sawRateLimit = true;
+          if (!rateLimitedModels.includes(targetModel)) {
+            rateLimitedModels.push(targetModel);
+          }
+          const hdrMs = parseRetryAfterMs(r.headers, { maxWaitMs: 60000 });
+          if (hdrMs !== null) lastRetryAfterMs = hdrMs;
+        }
         return r;
       } catch (err) {
         lastNetworkErr = err;
         console.error(`[gemini] timeout/fetch error (${targetModel}):`, err?.message || err);
         return null;
       }
+    };
+
+    const tryModel = async (targetModel) => {
+      if (!targetModel || tried.has(targetModel)) return null;
+      tried.add(targetModel);
+      return tryModelOnce(targetModel);
     };
 
     for (const m of initialList) {
@@ -276,6 +322,44 @@ export async function interpretWithGemini({
       }
     }
 
+    // If all available models hit 429/503, retry the primary rate-limited model with backoff/Retry-After
+    if (res && !res.ok && sawRateLimit && rateLimitedModels.length > 0) {
+      const retryModel = rateLimitedModels[0];
+      const maxRetries = retryOptions.maxRetries ?? 2;
+      if (maxRetries > 0) {
+        const initialWaitMs =
+          lastRetryAfterMs > 0
+            ? Math.min(retryOptions.maxWaitMs ?? 4000, lastRetryAfterMs)
+            : (retryOptions.baseDelayMs ?? 600);
+        const sleepFn = retryOptions.sleepFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+        if (initialWaitMs > 0) {
+          console.warn(`[gemini] HTTP 429 (${retryModel}), aguardando ${initialWaitMs}ms antes de tentar novamente`);
+          await sleepFn(initialWaitMs);
+        }
+        const retryResult = await executeWithRateLimitRetry(
+          () => tryModelOnce(retryModel),
+          {
+            maxRetries: Math.max(0, maxRetries - 1),
+            baseDelayMs: (retryOptions.baseDelayMs ?? 600) * 2,
+            maxWaitMs: retryOptions.maxWaitMs ?? 4000,
+            sleepFn,
+            onRetry: ({ attempt, status, waitMs }) => {
+              console.warn(`[gemini] HTTP ${status} (${retryModel}), nova tentativa ${attempt + 1} após ${waitMs}ms`);
+            },
+          }
+        );
+        if (retryResult.response) {
+          res = retryResult.response;
+          if (res.ok) {
+            cachedResolvedModel = retryModel;
+          } else if (res.status === 429) {
+            const hdrMs = parseRetryAfterMs(res.headers, { maxWaitMs: 60000 });
+            lastRetryAfterMs = hdrMs ?? Math.max(lastRetryAfterMs, retryResult.lastWaitMs, initialWaitMs);
+          }
+        }
+      }
+    }
+
     if (!res) {
       throw lastNetworkErr || new Error("Sem conexão com o Gemini");
     }
@@ -287,6 +371,15 @@ export async function interpretWithGemini({
         detail = res && typeof res.text === "function" ? (await res.text()).slice(0, 220) : "";
       } catch {}
       console.error(`[gemini] HTTP ${status} (${activeModel}): ${detail}`);
+      if (status === 429 || sawRateLimit) {
+        const retryAfterSec = lastRetryAfterMs > 0 ? Math.ceil(lastRetryAfterMs / 1000) : null;
+        return {
+          status: "rate_limited",
+          httpStatus: 429,
+          retryAfterSec,
+          reply: buildRateLimitUserMessage(retryAfterSec),
+        };
+      }
       return { status: "error", reply: `Gemini retornou erro HTTP ${status}.` };
     }
 

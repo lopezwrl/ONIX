@@ -1,4 +1,5 @@
 import { fetchUnreadSummary } from "../src/integrations/email_oauth.js";
+import { sanitizeUntrustedEmailText } from "../src/email_sanitizer.js";
 
 export default {
   name: "email_read",
@@ -108,9 +109,14 @@ export default {
       if (!res.subjects.length) {
         return { status: "ok", reply: `Não encontrei e-mails sobre ${searchQuery.replace(/\s+OR\s+/gi, " ou ")}.` };
       }
+      const cleanSubj = sanitizeUntrustedEmailText(res.subjects[0], { maxChars: 140 });
+      const cleanPrev = sanitizeUntrustedEmailText(res.previews?.[0] || "", { maxChars: 220 });
+      if (cleanSubj.suspicious || cleanPrev.suspicious) {
+        ctx.db?.logAudit?.("email_prompt_injection_isolated", { sender: res.senders?.[0] || "" });
+      }
       const sender = res.senders?.[0] ? `de ${res.senders[0]}: ` : "";
-      const firstSnippet = res.previews?.[0] ? ` ${res.previews[0].slice(0, 220)}` : "";
-      return { status: "ok", reply: `Encontrei ${sender}${res.subjects[0]}.${firstSnippet}` };
+      const firstSnippet = cleanPrev.text ? ` ${cleanPrev.text}` : "";
+      return { status: "ok", reply: `Encontrei ${sender}${cleanSubj.text}.${firstSnippet}` };
     }
 
     if (
@@ -129,8 +135,12 @@ export default {
         return { status: "ok", reply: `Você não tem e-mails importantes ou notícias relevantes não lidas.${extra}` };
       }
       const formatted = res.subjects.slice(0, 5).map((subj, idx) => {
+        const cleanSubj = sanitizeUntrustedEmailText(subj, { maxChars: 140 });
+        if (cleanSubj.suspicious) {
+          ctx.db?.logAudit?.("email_prompt_injection_isolated", { sender: res.senders?.[idx] || "" });
+        }
         const sender = res.senders?.[idx];
-        return sender ? `de ${sender}: ${subj}` : subj;
+        return sender ? `de ${sender}: ${cleanSubj.text}` : cleanSubj.text;
       });
       const filterNote = filteredTotal > 0 ? ` (filtrei ${filteredTotal} anúncio(s)/spam(s))` : "";
       return { status: "ok", reply: `Os ${formatted.length} principais e-mails e notícias importantes${filterNote}: ${formatted.join("; ")}.` };

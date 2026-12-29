@@ -5,6 +5,11 @@ export default {
   description: "Envia e-mail via OAuth 2.0 (risco alto, desativado por padrão).",
   phrases: ["enviar email", "enviar e-mail", "mandar email"],
   risk: "high",
+  confirmationMessage(args) {
+    const to = String(args?.to || "destinatário não informado").trim();
+    const subj = String(args?.subject || "sem assunto").trim();
+    return `Confirma enviar e-mail para ${to} com assunto "${subj}"? Diga sim ou não.`;
+  },
   parametersSchema: {
     type: "object",
     additionalProperties: false,

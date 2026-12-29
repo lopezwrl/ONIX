@@ -58,13 +58,22 @@
   "voiceprint": {
     "onnx_model_path": "models/voiceprint/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
     "store_path": "data/voiceprint.enc",
-    "similarity_threshold": 0.48,
+    "similarity_threshold": 0.52,
     "enroll_phrases": [
       "computador abrir sistema pessoal",
       "computador verificar minha voz agora",
       "computador confirmar identidade do usuário"
     ],
-    "enforce_verification": false
+    "enforce_verification": false,
+    "guest_mode_on_unrecognized": true
+  },
+  "face_id": {
+    "enabled": false,
+    "detector_model_path": "models/face/face_detection_yunet_2023mar.onnx",
+    "recognizer_model_path": "models/face/face_recognition_sface_2021dec.onnx",
+    "store_path": "data/faceprint.enc",
+    "similarity_threshold": 0.38,
+    "camera_index": 0
   },
   "privacy": {
     "record_raw_audio": false,
@@ -89,6 +98,42 @@
   },
   "database": {
     "path": "data/assistant.db"
+  },
+  "memory": {
+    "max_prompt_items": 4,
+    "max_prompt_chars": 420,
+    "min_relevance_score": 0.18
+  },
+  "proactivity": {
+    "enabled": true,
+    "quiet_hours_start": "22:00",
+    "quiet_hours_end": "07:30",
+    "max_interruptions_per_hour": 2,
+    "max_interruptions_per_day": 6,
+    "min_cooldown_minutes": 15,
+    "event_reminder_lead_minutes": 15,
+    "daily_summary_enabled": true,
+    "daily_summary_time": "08:30",
+    "daily_summary_window_minutes": 120,
+    "ask_when_missing_info": true,
+    "idle_checkin_enabled": false
+  },
+  "autonomy": {
+    "default_safe": "livre",
+    "default_medium": "confirma",
+    "default_high": "confirma",
+    "actions": {
+      "desktop_file": "avisa",
+      "close_app": "confirma",
+      "run_shell": "nunca"
+    }
+  },
+  "documents": {
+    "search_dirs": [],
+    "max_files": 300,
+    "max_file_size_kb": 2048,
+    "max_depth": 4,
+    "max_results": 5
   },
   "egress": {
     "log_path": "data/egress_log.jsonl"

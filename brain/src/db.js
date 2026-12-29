@@ -116,7 +116,303 @@ export class EncryptedDatabase {
         last_reviewed_at TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
       );
+
+      CREATE TABLE IF NOT EXISTS personal_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL CHECK(category IN ('preference', 'routine', 'project', 'person')),
+        memory_key TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'user',
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_personal_memories_category_updated
+        ON personal_memories(category, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS action_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        command_id INTEGER,
+        action_name TEXT NOT NULL,
+        autonomy_level TEXT NOT NULL DEFAULT 'livre',
+        risk_level TEXT NOT NULL DEFAULT 'low',
+        status TEXT NOT NULL DEFAULT 'ok',
+        summary TEXT NOT NULL DEFAULT '',
+        args_json TEXT NOT NULL DEFAULT '{}',
+        undo_type TEXT NOT NULL DEFAULT '',
+        undo_payload_json TEXT NOT NULL DEFAULT '{}',
+        undone INTEGER NOT NULL DEFAULT 0,
+        undone_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_action_journal_id_undone
+        ON action_journal(undone, id DESC);
+
+      CREATE TABLE IF NOT EXISTS email_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
     `);
+  }
+
+  addEmailDraft({ to = "", subject, body }) {
+    const cleanSubject = String(subject || "").trim().slice(0, 160);
+    const cleanBody = String(body || "").trim().slice(0, 4000);
+    if (!cleanSubject || !cleanBody) return null;
+    const info = this.db
+      .prepare(`INSERT INTO email_drafts (recipient, subject, body) VALUES (?, ?, ?)`)
+      .run(String(to || "").trim().slice(0, 160), cleanSubject, cleanBody);
+    const id = Number(info.lastInsertRowid);
+    this.logAudit("email_draft_saved", { draftId: id, recipient: String(to || "").trim() });
+    return id;
+  }
+
+  listEmailDrafts(limit = 10) {
+    return this.db
+      .prepare(`SELECT id, recipient, subject, body, created_at FROM email_drafts ORDER BY id DESC LIMIT ?`)
+      .all(Math.max(1, Math.min(50, Number(limit) || 10)));
+  }
+
+  deleteEmailDraftById(id) {
+    const res = this.db.prepare(`DELETE FROM email_drafts WHERE id = ?`).run(Number(id));
+    return res.changes > 0;
+  }
+
+  recordActionJournal({
+    commandId = null,
+    actionName,
+    autonomyLevel = "livre",
+    riskLevel = "low",
+    status = "ok",
+    summary = "",
+    args = {},
+    undoType = "",
+    undoPayload = null,
+  }) {
+    const info = this.db
+      .prepare(
+        `INSERT INTO action_journal
+          (command_id, action_name, autonomy_level, risk_level, status, summary, args_json, undo_type, undo_payload_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        commandId,
+        String(actionName || "unknown"),
+        String(autonomyLevel || "livre"),
+        String(riskLevel || "low"),
+        String(status || "ok"),
+        String(summary || "").slice(0, 300),
+        JSON.stringify(args || {}),
+        String(undoType || ""),
+        JSON.stringify(undoPayload || {})
+      );
+    return Number(info.lastInsertRowid);
+  }
+
+  listActionJournal(limit = 20) {
+    const maxRows = Math.max(1, Math.min(200, Number(limit) || 20));
+    return this.db
+      .prepare(
+        `SELECT id, command_id, action_name, autonomy_level, risk_level, status, summary,
+                args_json, undo_type, undo_payload_json, undone, undone_at, created_at
+         FROM action_journal
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(maxRows);
+  }
+
+  getLastUndoableAction() {
+    return (
+      this.db
+        .prepare(
+          `SELECT id, command_id, action_name, autonomy_level, risk_level, status, summary,
+                  args_json, undo_type, undo_payload_json, undone, undone_at, created_at
+           FROM action_journal
+           WHERE undone = 0 AND undo_type != ''
+           ORDER BY id DESC
+           LIMIT 1`
+        )
+        .get() || null
+    );
+  }
+
+  markActionUndone(id, detail = "") {
+    const res = this.db
+      .prepare(
+        `UPDATE action_journal
+         SET undone = 1,
+             undone_at = datetime('now', 'localtime')
+         WHERE id = ? AND undone = 0`
+      )
+      .run(Number(id));
+    if (res.changes > 0) {
+      this.logAudit("action_undone", { journalId: Number(id), detail: String(detail || "") });
+    }
+    return res.changes > 0;
+  }
+
+  deleteNoteById(id) {
+    const res = this.db.prepare(`DELETE FROM notes WHERE id = ?`).run(Number(id));
+    return res.changes > 0;
+  }
+
+  deleteScheduledEventById(id) {
+    const res = this.db.prepare(`DELETE FROM scheduled_events WHERE id = ?`).run(Number(id));
+    return res.changes > 0;
+  }
+
+  upsertPersonalMemory({ category = "preference", key = "", content, tags = [], source = "user" }) {
+    const validCategories = new Set(["preference", "routine", "project", "person"]);
+    const cleanCategory = validCategories.has(String(category || "").toLowerCase().trim())
+      ? String(category).toLowerCase().trim()
+      : "preference";
+    const cleanContent = String(content || "").replace(/\s+/g, " ").trim().slice(0, 400);
+    if (!cleanContent) return null;
+    const cleanKey = String(key || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const cleanTags = Array.isArray(tags)
+      ? tags.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean).slice(0, 10).join(",")
+      : String(tags || "").trim().toLowerCase().slice(0, 200);
+    const cleanSource = String(source || "user").trim().slice(0, 40) || "user";
+
+    let existing = null;
+    if (cleanKey) {
+      existing = this.db
+        .prepare(
+          `SELECT id FROM personal_memories
+           WHERE category = ? AND lower(memory_key) = lower(?)
+           LIMIT 1`
+        )
+        .get(cleanCategory, cleanKey);
+    }
+    if (!existing) {
+      existing = this.db
+        .prepare(
+          `SELECT id FROM personal_memories
+           WHERE category = ? AND lower(content) = lower(?)
+           LIMIT 1`
+        )
+        .get(cleanCategory, cleanContent);
+    }
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE personal_memories
+           SET memory_key = CASE WHEN ? != '' THEN ? ELSE memory_key END,
+               content = ?,
+               tags = CASE WHEN ? != '' THEN ? ELSE tags END,
+               source = ?,
+               updated_at = datetime('now', 'localtime')
+           WHERE id = ?`
+        )
+        .run(cleanKey, cleanKey, cleanContent, cleanTags, cleanTags, cleanSource, existing.id);
+      this.logAudit("personal_memory_updated", { memoryId: existing.id, category: cleanCategory });
+      return {
+        ...this.getPersonalMemoryById(existing.id),
+        updated: true,
+      };
+    }
+
+    const info = this.db
+      .prepare(
+        `INSERT INTO personal_memories (category, memory_key, content, tags, source)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(cleanCategory, cleanKey, cleanContent, cleanTags, cleanSource);
+    const id = Number(info.lastInsertRowid);
+    this.logAudit("personal_memory_added", { memoryId: id, category: cleanCategory });
+    return {
+      ...this.getPersonalMemoryById(id),
+      updated: false,
+    };
+  }
+
+  getPersonalMemoryById(id) {
+    return (
+      this.db
+        .prepare(
+          `SELECT id, category, memory_key, content, tags, source, created_at, updated_at
+           FROM personal_memories
+           WHERE id = ?`
+        )
+        .get(Number(id)) || null
+    );
+  }
+
+  listPersonalMemories({ category = "", query = "", limit = 50 } = {}) {
+    const cleanCategory = String(category || "").toLowerCase().trim();
+    const cleanQuery = String(query || "").trim();
+    const maxRows = Math.max(1, Math.min(200, Number(limit) || 50));
+
+    const where = [];
+    const params = [];
+    if (cleanCategory) {
+      where.push("category = ?");
+      params.push(cleanCategory);
+    }
+    if (cleanQuery) {
+      where.push("(lower(content) LIKE lower(?) OR lower(memory_key) LIKE lower(?) OR lower(tags) LIKE lower(?))");
+      const like = `%${cleanQuery}%`;
+      params.push(like, like, like);
+    }
+
+    const sql = `
+      SELECT id, category, memory_key, content, tags, source, created_at, updated_at
+      FROM personal_memories
+      ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?
+    `;
+    return this.db.prepare(sql).all(...params, maxRows);
+  }
+
+  forgetPersonalMemory({ id = null, ids = null, category = "", all = false } = {}) {
+    if (id !== null && id !== undefined) {
+      const row = this.getPersonalMemoryById(id);
+      if (!row) return { deletedCount: 0, deleted: [] };
+      const res = this.db.prepare(`DELETE FROM personal_memories WHERE id = ?`).run(Number(id));
+      if (res.changes > 0) {
+        this.logAudit("personal_memory_forgotten", { memoryIds: [Number(id)], category: row.category });
+      }
+      return { deletedCount: res.changes, deleted: res.changes > 0 ? [row] : [] };
+    }
+
+    if (Array.isArray(ids) && ids.length > 0) {
+      const numericIds = [...new Set(ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))];
+      if (!numericIds.length) return { deletedCount: 0, deleted: [] };
+      const placeholders = numericIds.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT id, category, memory_key, content, tags, source, created_at, updated_at
+           FROM personal_memories
+           WHERE id IN (${placeholders})`
+        )
+        .all(...numericIds);
+      if (!rows.length) return { deletedCount: 0, deleted: [] };
+      const res = this.db.prepare(`DELETE FROM personal_memories WHERE id IN (${placeholders})`).run(...numericIds);
+      this.logAudit("personal_memory_forgotten", { memoryIds: rows.map((r) => r.id) });
+      return { deletedCount: res.changes, deleted: rows };
+    }
+
+    if (all) {
+      const cleanCategory = String(category || "").toLowerCase().trim();
+      const rows = this.listPersonalMemories({ category: cleanCategory, limit: 200 });
+      const res = cleanCategory
+        ? this.db.prepare(`DELETE FROM personal_memories WHERE category = ?`).run(cleanCategory)
+        : this.db.prepare(`DELETE FROM personal_memories`).run();
+      if (res.changes > 0) {
+        this.logAudit("personal_memory_forgotten", { all: true, category: cleanCategory || "all", count: res.changes });
+      }
+      return { deletedCount: res.changes, deleted: rows };
+    }
+
+    return { deletedCount: 0, deleted: [] };
   }
 
   addStudyTopic(topic, notes = "") {
@@ -415,6 +711,9 @@ export class EncryptedDatabase {
         .prepare(`SELECT * FROM unrecognized_voice_attempts ORDER BY id ASC`)
         .all(),
       integrations: this.db.prepare(`SELECT * FROM connected_integrations ORDER BY name ASC`).all(),
+      personalMemories: this.db.prepare(`SELECT * FROM personal_memories ORDER BY id ASC`).all(),
+      actionJournal: this.db.prepare(`SELECT * FROM action_journal ORDER BY id ASC`).all(),
+      emailDrafts: this.db.prepare(`SELECT * FROM email_drafts ORDER BY id ASC`).all(),
     };
   }
 
@@ -429,6 +728,9 @@ export class EncryptedDatabase {
       DELETE FROM email_preferences;
       DELETE FROM companion_memories;
       DELETE FROM study_topics;
+      DELETE FROM personal_memories;
+      DELETE FROM action_journal;
+      DELETE FROM email_drafts;
     `);
   }
 

@@ -29,7 +29,12 @@ from python.audio.tts_piper import PiperTTS
 from python.audio.voice_pipeline import VoicePipeline
 from python.bridge.ws_client import BrainClient
 from python.config import load_config
-from python.security.guardrails import AuditLogger, EmergencyStopController, GuardrailManager
+from python.security.guardrails import (
+    AuditLogger,
+    AutonomyPolicy,
+    EmergencyStopController,
+    GuardrailManager,
+)
 from python.security.vault import SecretVault
 from python.stt.gemini_stt import GeminiSTTEngine
 from python.stt.vosk_engine import VoskEngine
@@ -37,6 +42,7 @@ from python.stt.whisper_engine import WhisperEngine
 from python.ui.hotkey import CrossPlatformEmergencyHotkey
 from python.ui.orb_window import FloatingOrbWindow
 from python.ui.states import OrbState
+from python.voiceprint.face_id import FaceVerifier
 from python.voiceprint.speaker_id import SpeakerVerifier
 
 
@@ -410,9 +416,11 @@ def main(argv: list[str] | None = None) -> int:
     vault = SecretVault()
     audit_logger = AuditLogger(log_path=ROOT_DIR / "logs" / "actions_audit.jsonl")
     emergency_controller = EmergencyStopController(audit_logger=audit_logger)
+    autonomy_policy = AutonomyPolicy.from_config(config)
     guardrail_manager = GuardrailManager(
         audit_logger=audit_logger,
         emergency_controller=emergency_controller,
+        autonomy_policy=autonomy_policy,
     )
     state: dict[str, object] = {
         "brain_proc": None,
@@ -532,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
 
         vosk_engine = result.get("vosk_engine")
         verifier = result.get("verifier")
+        face_verifier = result.get("face_verifier")
         tts = result.get("tts")
         whisper_engine = result.get("whisper_engine")
         gemini_stt = result.get("gemini_stt")
@@ -554,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                 gemini_stt=gemini_stt,  # type: ignore[arg-type]
                 emergency_controller=emergency_controller,
                 on_chat_message=lambda role, text: orb.chat_message_received.emit(role, text),
+                face_verifier=face_verifier,  # type: ignore[arg-type]
             )
             state["pipeline"] = pipeline
             orb.quit_requested.connect(quit_app)
@@ -625,10 +635,21 @@ def main(argv: list[str] | None = None) -> int:
         verifier = SpeakerVerifier(
             onnx_model_path=ROOT_DIR / str(vp_cfg.get("onnx_model_path", "")),
             store_path=ROOT_DIR / str(vp_cfg.get("store_path", "data/voiceprint.enc")),
-            threshold=float(vp_cfg.get("similarity_threshold", 0.65)),
+            threshold=float(vp_cfg.get("similarity_threshold", 0.52)),
             sample_rate=int(audio_cfg.get("sample_rate", 16000)),
             vault=vault,
         )
+        face_cfg = config.get("face_id", {})
+        face_verifier: FaceVerifier | None = None
+        if bool(face_cfg.get("enabled", False)):
+            face_verifier = FaceVerifier(
+                detector_model_path=ROOT_DIR / str(face_cfg.get("detector_model_path", "models/face/face_detection_yunet_2023mar.onnx")),
+                recognizer_model_path=ROOT_DIR / str(face_cfg.get("recognizer_model_path", "models/face/face_recognition_sface_2021dec.onnx")),
+                store_path=ROOT_DIR / str(face_cfg.get("store_path", "data/faceprint.enc")),
+                threshold=float(face_cfg.get("similarity_threshold", 0.38)),
+                camera_index=int(face_cfg.get("camera_index", 0)),
+                vault=vault,
+            )
         tts = PiperTTS(
             model_path=ROOT_DIR / str(tts_cfg.get("piper_model_path", "")),
             config_path=ROOT_DIR / str(tts_cfg.get("piper_config_path", "")),
@@ -692,6 +713,8 @@ def main(argv: list[str] | None = None) -> int:
                 if should_preload_whisper and whisper_engine is not None:
                     f_models.append(pool.submit(whisper_engine.load))
                 f_models.append(pool.submit(load_verifier))
+                if face_verifier is not None and not args.ephemeral_keys:
+                    f_models.append(pool.submit(face_verifier.load))
                 f_models.append(pool.submit(tts.load))
             _, brain_client = f_brain.result()
             mic_monitor, mic_ok = f_mic.result()
@@ -704,6 +727,7 @@ def main(argv: list[str] | None = None) -> int:
             "mic_ok": mic_ok,
             "vosk_engine": vosk_engine,
             "verifier": verifier,
+            "face_verifier": face_verifier,
             "tts": tts,
             "whisper_engine": whisper_engine,
             "gemini_stt": gemini_stt,

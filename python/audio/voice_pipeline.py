@@ -31,6 +31,7 @@ from python.stt.gemini_stt import GeminiSTTEngine
 from python.stt.vosk_engine import VoskEngine, normalize_pt
 from python.stt.whisper_engine import WhisperEngine
 from python.ui.states import OrbState
+from python.voiceprint.face_id import FaceVerifier, OwnerIdentityResolver
 from python.voiceprint.speaker_id import SpeakerVerifier
 
 CONFIRM_WORDS = ("sim", "confirmo", "confirmar", "pode", "positivo", "autorizo", "ok")
@@ -167,6 +168,7 @@ class VoicePipeline:
         gemini_live: GeminiLiveAssistant | None = None,
         emergency_controller: EmergencyStopController | None = None,
         on_chat_message: Callable[[str, str], None] | None = None,
+        face_verifier: FaceVerifier | None = None,
     ) -> None:
         self.config = config
         self.mic_monitor = mic_monitor
@@ -193,7 +195,12 @@ class VoicePipeline:
         self.conversation_window_sec = float(stt_cfg.get("conversation_window_sec", 30.0))
         self.tts_mute_cooldown_sec = float(stt_cfg.get("tts_mute_cooldown_sec", 0.25))
         self.stay_attentive_after_wake = bool(stt_cfg.get("stay_attentive_after_wake", True))
-        self.idle_checkin_sec = float(stt_cfg.get("idle_checkin_sec", 180.0))
+        pro_cfg = config.get("proactivity", {})
+        self.proactivity_enabled = bool(pro_cfg.get("enabled", True))
+        self.idle_checkin_enabled = bool(pro_cfg.get("idle_checkin_enabled", False))
+        self.quiet_hours_start = str(pro_cfg.get("quiet_hours_start", "22:00"))
+        self.quiet_hours_end = str(pro_cfg.get("quiet_hours_end", "07:30"))
+        self.idle_checkin_sec = float(stt_cfg.get("idle_checkin_sec", 180.0)) if self.idle_checkin_enabled else 0.0
         self.owner_name = str(config.get("profile", {}).get("owner_name", "Loreny"))
         self.barge_in_enabled = bool(stt_cfg.get("barge_in_enabled", True))
         self.whisper_lazy_load = bool(stt_cfg.get("whisper_enabled", True)) and not bool(stt_cfg.get("whisper_preload", False))
@@ -207,7 +214,17 @@ class VoicePipeline:
         self.raw_audio_dir = Path(str(priv_cfg.get("raw_audio_dir", "data/recordings")))
 
         vp_cfg = config.get("voiceprint", {})
+        face_cfg = config.get("face_id", {})
         self.enforce_verification = bool(vp_cfg.get("enforce_verification", True))
+        self.guest_mode_on_unrecognized = bool(vp_cfg.get("guest_mode_on_unrecognized", True))
+        self.face_verifier = face_verifier
+        self._identity_resolver = OwnerIdentityResolver(
+            speaker_verifier=speaker_verifier,
+            face_verifier=face_verifier,
+            enforce_verification=self.enforce_verification,
+            guest_mode_on_unrecognized=self.guest_mode_on_unrecognized,
+            face_enabled=bool(face_cfg.get("enabled", False)),
+        )
 
         sample_rate = int(config.get("audio", {}).get("sample_rate", 16000))
         self.sample_rate = sample_rate
@@ -289,6 +306,7 @@ class VoicePipeline:
 
     def set_enforce_verification(self, enabled: bool) -> None:
         self.enforce_verification = bool(enabled)
+        self._identity_resolver.enforce_verification = bool(enabled)
 
     def set_continuous_mode(self, enabled: bool) -> None:
         if enabled:
@@ -760,23 +778,22 @@ class VoicePipeline:
         self.on_state(OrbState.THINKING)
         self._maybe_save_raw_audio(audio)
 
-        vr = self.verifier.verify(audio)
+        self._identity_resolver.enforce_verification = self.enforce_verification
+        identity = self._identity_resolver.resolve(audio)
         logger.info(
-            "[VOICEPRINT] enrolled=%s verified=%s enforce=%s score=%.3f reason=%s",
-            vr.enrolled,
-            vr.verified,
+            "[IDENTITY] role=%s verified=%s method=%s enforce=%s voice_score=%.3f face_score=%.3f reason=%s",
+            identity.role,
+            identity.verified,
+            identity.auth_method,
             self.enforce_verification,
-            vr.score,
-            vr.reason,
+            identity.voice_score,
+            identity.face_score,
+            identity.reason,
         )
-        speaker_verified = (
-            vr.verified
-            if (vr.enrolled and self.enforce_verification)
-            else True
-        )
+        speaker_verified = identity.verified
         self._last_speaker_verified = speaker_verified
-        self._last_speaker_enrolled = vr.enrolled
-        self._last_speaker_score = vr.score
+        self._last_speaker_enrolled = identity.voice_enrolled
+        self._last_speaker_score = identity.voice_score
 
         prosody = _extract_voice_prosody(audio, text, self.sample_rate)
         brain_started = time.monotonic()
@@ -786,8 +803,11 @@ class VoicePipeline:
                 "text": text,
                 "confidence": confidence,
                 "speakerVerified": speaker_verified,
-                "speakerEnrolled": vr.enrolled,
-                "speakerScore": vr.score,
+                "speakerEnrolled": identity.voice_enrolled,
+                "speakerScore": identity.voice_score,
+                "faceScore": identity.face_score,
+                "actorRole": identity.role,
+                "authMethod": identity.auth_method,
                 "voiceProsody": prosody,
                 "timestamp": datetime.now().isoformat(),
             }
@@ -855,14 +875,22 @@ class VoicePipeline:
         if status == "needs_pin":
             action_summary = str(resp.get("actionSummary", resp.get("reply", "Ação sensível")))
             challenge = resp.get("challengePhrase")
+            req_id = resp.get("requestId")
             if reply:
                 self._deliver_reply(reply, final_state=OrbState.THINKING, speak_reply=speak_reply)
             accepted, pin, challenge_answer = self.request_pin(action_summary, challenge)
+            if not accepted and req_id:
+                try:
+                    pstat = self.brain.request({"type": "pending_status", "requestId": req_id}, timeout=2.0)
+                    if pstat.get("status") == "resolved" and isinstance(pstat.get("response"), dict):
+                        return self._process_brain_response(pstat["response"], speak_reply=speak_reply)
+                except Exception:
+                    pass
             pin_ok = bool(accepted and self.vault.verify_pin(pin))
             follow = self.brain.request(
                 {
                     "type": "pin_verify",
-                    "requestId": resp.get("requestId"),
+                    "requestId": req_id,
                     "confirmed": accepted,
                     "pinOk": pin_ok,
                     "challengeAnswer": challenge_answer,
@@ -874,6 +902,21 @@ class VoicePipeline:
             return self._deliver_reply(
                 reply or "Estou offline no momento.",
                 final_state=OrbState.OFFLINE,
+                speak_reply=speak_reply,
+            )
+        if status == "rate_limited":
+            next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
+            return self._deliver_reply(
+                reply or "Atingi o limite temporário da API do Gemini. Tente novamente em alguns segundos.",
+                final_state=next_st,
+                speak_reply=speak_reply,
+            )
+        if status == "needs_info":
+            if self.stay_attentive_after_wake:
+                self._continuous_mode.set()
+            return self._deliver_reply(
+                reply or "Pode me passar mais detalhes?",
+                final_state=OrbState.LISTENING,
                 speak_reply=speak_reply,
             )
         if status in ("error", "denied"):
@@ -1013,6 +1056,26 @@ class VoicePipeline:
             self._drain_queue()
             self.vosk.reset_wake()
 
+    def _is_in_quiet_hours(self, now: datetime | None = None) -> bool:
+        def _to_min(hhmm: str) -> int | None:
+            parts = str(hhmm or "").strip().split(":")
+            if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+                return None
+            h, m = int(parts[0]), int(parts[1])
+            if not (0 <= h <= 23 and 0 <= m <= 59):
+                return None
+            return h * 60 + m
+
+        start = _to_min(self.quiet_hours_start)
+        end = _to_min(self.quiet_hours_end)
+        if start is None or end is None or start == end:
+            return False
+        dt = now or datetime.now()
+        cur = dt.hour * 60 + dt.minute
+        if start < end:
+            return start <= cur < end
+        return cur >= start or cur < end
+
     def _run(self) -> None:
         last_notif_poll = 0.0
         last_health_recover = 0.0
@@ -1026,7 +1089,10 @@ class VoicePipeline:
                     if not self.brain.is_connected:
                         self.brain.connect(timeout=1.5)
                 if (
-                    self.idle_checkin_sec > 0
+                    self.proactivity_enabled
+                    and self.idle_checkin_enabled
+                    and self.idle_checkin_sec > 0
+                    and not self._is_in_quiet_hours()
                     and (self.mic_monitor is None or not self.mic_monitor.is_paused)
                     and not self._idle_checkin_sent
                     and (now - self._last_user_activity_at) >= self.idle_checkin_sec

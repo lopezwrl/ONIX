@@ -212,3 +212,40 @@ def test_clean_transcript_normalizes_wake_mishearing_and_vosk_partial_debounce()
     chunk = np.ones(512, dtype=np.float32) * 0.1
     assert eng.process_wake_chunk(chunk) is None  # 1st partial blip ignored
     assert eng.process_wake_chunk(chunk) == "wake"  # sustained across 2nd partial triggers wake
+
+
+def test_gemini_stt_retries_on_429_with_backoff() -> None:
+    calls: list[str] = []
+    waits: list[float] = []
+
+    class FakeModels429:
+        def generate_content(self, model: str, contents: object, config: object):
+            del contents, config
+            calls.append(model)
+            if len(calls) == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            return SimpleNamespace(text="lembra que eu prefiro café sem açúcar")
+
+        def list(self):
+            return []
+
+    class FakeClient429:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+            self.models = FakeModels429()
+
+    eng = GeminiSTTEngine(
+        api_key="fake-key-for-test",
+        model="gemini-flash-lite-latest",
+        client_factory=FakeClient429,
+        rate_limit_retries=1,
+        rate_limit_delay_sec=0.5,
+        sleep_fn=waits.append,
+    )
+    audio = np.sin(np.linspace(0, 40, 4000, dtype=np.float32)) * 0.25
+    res = eng.transcribe(audio, sample_rate=16000)
+
+    assert res.text == "lembra que eu prefiro café sem açúcar"
+    assert calls == ["gemini-flash-lite-latest", "gemini-flash-lite-latest"]
+    assert waits == [0.5]
+    assert eng.last_rate_limited is False

@@ -39,12 +39,14 @@ class SpeakerVerifier:
     """Lightweight ONNX speaker verification with AES-GCM encrypted voiceprint."""
 
     VAULT_KEY_NAME = "voiceprint_aes_key"
+    MIN_VOICED_SECONDS = 0.35
+    MIN_ACTIVE_RMS = 0.004
 
     def __init__(
         self,
         onnx_model_path: str | Path,
         store_path: str | Path,
-        threshold: float = 0.65,
+        threshold: float = 0.52,
         sample_rate: int = 16000,
         vault: SecretVault | None = None,
     ) -> None:
@@ -56,6 +58,7 @@ class SpeakerVerifier:
 
         self._extractor: Any = None
         self._enrolled_embedding: np.ndarray | None = None
+        self._enrolled_templates: list[np.ndarray] = []
 
     @property
     def model_available(self) -> bool:
@@ -64,6 +67,32 @@ class SpeakerVerifier:
     @property
     def is_enrolled(self) -> bool:
         return self._enrolled_embedding is not None
+
+    @property
+    def template_count(self) -> int:
+        if self._enrolled_templates:
+            return len(self._enrolled_templates)
+        return 1 if self._enrolled_embedding is not None else 0
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        """Return local diagnostics for Sherpa-ONNX speaker verification."""
+        version = "not_installed"
+        try:
+            import sherpa_onnx
+
+            version = str(getattr(sherpa_onnx, "__version__", "unknown"))
+        except ImportError:
+            pass
+        return {
+            "engine": "sherpa-onnx",
+            "license": "Apache-2.0",
+            "version": version,
+            "model_path": str(self.onnx_model_path),
+            "model_available": self.model_available,
+            "is_enrolled": self.is_enrolled,
+            "template_count": self.template_count,
+            "threshold": self.threshold,
+        }
 
     def load(self) -> bool:
         """Load ONNX speaker extractor and decrypt stored voiceprint if present."""
@@ -124,7 +153,7 @@ class SpeakerVerifier:
         return emb
 
     def enroll(self, audio_samples: list[np.ndarray]) -> int:
-        """Create and save encrypted average voiceprint from multiple utterances."""
+        """Create and save encrypted multi-sample voiceprint from multiple utterances."""
         if not audio_samples:
             raise ValueError("Nenhuma amostra de áudio fornecida.")
         embeddings = [self.extract_embedding(samples) for samples in audio_samples]
@@ -133,8 +162,18 @@ class SpeakerVerifier:
         if norm > 0.0:
             mean_emb = mean_emb / norm
         self._enrolled_embedding = mean_emb
-        self._save_encrypted_voiceprint(mean_emb)
+        self._enrolled_templates = embeddings
+        self._save_encrypted_voiceprint(mean_emb, templates=embeddings)
         return int(mean_emb.shape[0])
+
+    def _score_embedding(self, emb: np.ndarray) -> float:
+        assert self._enrolled_embedding is not None
+        centroid_score = cosine_similarity(self._enrolled_embedding, emb)
+        if not self._enrolled_templates:
+            return centroid_score
+        best_template = max(cosine_similarity(tpl, emb) for tpl in self._enrolled_templates)
+        blended = 0.65 * centroid_score + 0.35 * best_template
+        return float(max(-1.0, min(1.0, blended)))
 
     def verify(self, audio_float32: np.ndarray) -> VerificationResult:
         """Verify speaker identity against stored encrypted voiceprint."""
@@ -152,8 +191,18 @@ class SpeakerVerifier:
                 enrolled=True,
                 reason="onnx_model_missing",
             )
-        emb = self.extract_embedding(audio_float32)
-        score = cosine_similarity(self._enrolled_embedding, emb)
+        voiced = self._extract_voiced_audio(audio_float32, self.sample_rate)
+        voiced_rms = float(np.sqrt(np.mean(np.square(voiced)))) if voiced.size else 0.0
+        min_active_samples = int(self.MIN_VOICED_SECONDS * self.sample_rate)
+        if voiced.size < min_active_samples or voiced_rms < self.MIN_ACTIVE_RMS:
+            return VerificationResult(
+                verified=False,
+                score=0.0,
+                enrolled=True,
+                reason="audio_too_short_or_silent",
+            )
+        emb = self.extract_embedding(voiced)
+        score = self._score_embedding(emb)
         return VerificationResult(
             verified=score >= self.threshold,
             score=score,
@@ -165,11 +214,22 @@ class SpeakerVerifier:
         raw_b64 = self.vault.get_or_create_key(self.VAULT_KEY_NAME, num_bytes=32)
         return base64.urlsafe_b64decode(raw_b64.encode("ascii"))[:32]
 
-    def _save_encrypted_voiceprint(self, embedding: np.ndarray) -> None:
+    def _save_encrypted_voiceprint(
+        self,
+        embedding: np.ndarray,
+        templates: list[np.ndarray] | None = None,
+    ) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
         aes = AESGCM(self._get_aes_key())
         nonce = os.urandom(12)
-        payload = json.dumps({"dim": int(embedding.shape[0]), "vec": embedding.tolist()}).encode("utf-8")
+        payload_obj: dict[str, Any] = {
+            "version": 2 if templates else 1,
+            "dim": int(embedding.shape[0]),
+            "vec": embedding.tolist(),
+        }
+        if templates:
+            payload_obj["templates"] = [t.tolist() for t in templates]
+        payload = json.dumps(payload_obj).encode("utf-8")
         ciphertext = aes.encrypt(nonce, payload, b"assistente-voz-voiceprint-v1")
         self.store_path.write_bytes(nonce + ciphertext)
 
@@ -182,6 +242,12 @@ class SpeakerVerifier:
             aes = AESGCM(self._get_aes_key())
             plain = aes.decrypt(nonce, ciphertext, b"assistente-voz-voiceprint-v1")
             data = json.loads(plain.decode("utf-8"))
-            return np.asarray(data["vec"], dtype=np.float32)
+            vec = np.asarray(data["vec"], dtype=np.float32)
+            raw_templates = data.get("templates")
+            if isinstance(raw_templates, list) and raw_templates:
+                self._enrolled_templates = [np.asarray(t, dtype=np.float32) for t in raw_templates]
+            else:
+                self._enrolled_templates = [vec]
+            return vec
         except Exception:
             return None

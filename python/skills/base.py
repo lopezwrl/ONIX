@@ -46,6 +46,8 @@ class SkillContext:
     audit_logger: Any = None
     emergency_controller: Any = None
     config: dict[str, Any] | None = None
+    brain_client: Any = None
+    actor_role: str = "owner"
 
     @property
     def is_stopped(self) -> bool:

@@ -33,6 +33,10 @@ class PinVerificationDialog(QDialog):
         title.setWordWrap(True)
         layout.addWidget(title)
 
+        hint = QLabel("Digite seu PIN abaixo ou aprove pelo celular no Ônix Mobile.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
         pin_label = QLabel("Digite seu PIN:")
         layout.addWidget(pin_label)
         self.pin_input = QLineEdit()

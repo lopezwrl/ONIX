@@ -24,6 +24,34 @@ RISK_SAFE = "safe"
 RISK_SENSITIVE = "sensitive"
 RISK_FORBIDDEN = "forbidden"
 
+AUTONOMY_LIVRE = "livre"
+AUTONOMY_AVISA = "avisa"
+AUTONOMY_CONFIRMA = "confirma"
+AUTONOMY_NUNCA = "nunca"
+
+VALID_AUTONOMY_LEVELS: frozenset[str] = frozenset(
+    {AUTONOMY_LIVRE, AUTONOMY_AVISA, AUTONOMY_CONFIRMA, AUTONOMY_NUNCA}
+)
+
+_AUTONOMY_STRICTNESS: dict[str, int] = {
+    AUTONOMY_LIVRE: 0,
+    AUTONOMY_AVISA: 1,
+    AUTONOMY_CONFIRMA: 2,
+    AUTONOMY_NUNCA: 3,
+}
+
+DEFAULT_NOTIFY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "open_app",
+        "open_url",
+        "navigate",
+        "new_tab",
+        "close_tab",
+        "open_folder",
+        "desktop_file",
+    }
+)
+
 SAFE_ACTIONS: frozenset[str] = frozenset(
     {
         "open_app",
@@ -671,6 +699,264 @@ class EmergencyStopController:
             self.triggered_at = None
 
 
+def _min_autonomy_for_risk(risk: str) -> str:
+    """Minimum permissible autonomy level for a risk tier (never weakens security)."""
+    if risk == RISK_FORBIDDEN:
+        return AUTONOMY_NUNCA
+    if risk == RISK_SENSITIVE:
+        return AUTONOMY_CONFIRMA
+    return AUTONOMY_LIVRE
+
+
+class AutonomyPolicy:
+    """Maps actions to the 4 autonomy levels ('livre', 'avisa', 'confirma', 'nunca').
+
+    Security invariant: policy overrides may tighten an action's autonomy level,
+    but can NEVER weaken 'forbidden' (always 'nunca') or 'sensitive' (at least 'confirma').
+    """
+
+    def __init__(
+        self,
+        overrides: dict[str, str] | None = None,
+        *,
+        default_safe: str = AUTONOMY_LIVRE,
+        notify_actions: Iterable[str] | None = None,
+    ) -> None:
+        self.default_safe = (
+            default_safe if default_safe in VALID_AUTONOMY_LEVELS else AUTONOMY_LIVRE
+        )
+        self.notify_actions: set[str] = (
+            {str(a).strip().lower() for a in notify_actions}
+            if notify_actions is not None
+            else set()
+        )
+        self._overrides: dict[str, str] = {}
+        for action_name, level in (overrides or {}).items():
+            clean_action = str(action_name or "").strip().lower()
+            clean_level = str(level or "").strip().lower()
+            if clean_action and clean_level in VALID_AUTONOMY_LEVELS:
+                self._overrides[clean_action] = clean_level
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any] | None = None) -> AutonomyPolicy:
+        cfg = (config or {}).get("autonomy", {}) if isinstance(config, dict) else {}
+        actions_map = cfg.get("actions") if isinstance(cfg.get("actions"), dict) else {}
+        default_safe = str(cfg.get("default_safe", AUTONOMY_LIVRE)).strip().lower()
+        return cls(overrides=actions_map, default_safe=default_safe)
+
+    def set_level(self, action_name: str, level: str) -> str:
+        """Set autonomy level for an action while refusing to weaken baseline safety."""
+        clean_action = str(action_name or "").strip().lower()
+        clean_level = str(level or "").strip().lower()
+        if not clean_action:
+            raise ValueError("Nome da ação não pode ser vazio.")
+        if clean_level not in VALID_AUTONOMY_LEVELS:
+            raise ValueError(
+                f"Nível de autonomia inválido: '{level}'. Use: livre, avisa, confirma ou nunca."
+            )
+        base_risk = classify_action_risk(clean_action, {})
+        min_level = _min_autonomy_for_risk(base_risk)
+        if _AUTONOMY_STRICTNESS[clean_level] < _AUTONOMY_STRICTNESS[min_level]:
+            raise SecurityViolationError(
+                f"Não é permitido reduzir '{clean_action}' para '{clean_level}' (mínimo seguro: '{min_level}')."
+            )
+        self._overrides[clean_action] = clean_level
+        return clean_level
+
+    def resolve(
+        self,
+        action_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        untrusted_source: bool = False,
+    ) -> tuple[str, str]:
+        """Return (risk_tier, autonomy_level) for the given action."""
+        risk = classify_action_risk(action_name, args=args, untrusted_source=untrusted_source)
+        min_level = _min_autonomy_for_risk(risk)
+        if risk == RISK_FORBIDDEN:
+            return risk, AUTONOMY_NUNCA
+
+        clean_action = str(action_name or "").strip().lower()
+        configured = self._overrides.get(clean_action)
+        if configured is None:
+            if risk == RISK_SENSITIVE:
+                configured = AUTONOMY_CONFIRMA
+            elif clean_action in self.notify_actions:
+                configured = AUTONOMY_AVISA
+            else:
+                configured = self.default_safe
+
+        if _AUTONOMY_STRICTNESS[configured] < _AUTONOMY_STRICTNESS[min_level]:
+            return risk, min_level
+        return risk, configured
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "default_safe": self.default_safe,
+            "overrides": dict(self._overrides),
+        }
+
+
+def resolve_autonomy_level(
+    action_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    untrusted_source: bool = False,
+    policy: AutonomyPolicy | None = None,
+) -> str:
+    """Resolve the effective autonomy level ('livre', 'avisa', 'confirma', 'nunca')."""
+    active = policy or AutonomyPolicy()
+    _, level = active.resolve(action_name, args=args, untrusted_source=untrusted_source)
+    return level
+
+
+@dataclass
+class ActionRecord:
+    """Structured record of an executed/blocked action with optional undo handler."""
+
+    record_id: int
+    timestamp: str
+    action: str
+    risk: str
+    autonomy: str
+    status: str
+    args: dict[str, Any]
+    source: str
+    reason: str = ""
+    undo_description: str = ""
+    undoable: bool = False
+    undone: bool = False
+    undone_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "record_id": self.record_id,
+            "timestamp": self.timestamp,
+            "action": self.action,
+            "risk": self.risk,
+            "autonomy": self.autonomy,
+            "status": self.status,
+            "args": dict(self.args),
+            "source": self.source,
+            "reason": self.reason,
+            "undo_description": self.undo_description,
+            "undoable": self.undoable,
+            "undone": self.undone,
+            "undone_at": self.undone_at,
+        }
+
+
+class UndoJournal:
+    """Thread-safe action journal supporting undo for reversible actions."""
+
+    def __init__(self, audit_logger: AuditLogger | None = None, max_records: int = 200) -> None:
+        self._audit_logger = audit_logger
+        self._max_records = max(10, int(max_records))
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._records: list[ActionRecord] = []
+        self._undo_handlers: dict[int, Callable[[], Any]] = {}
+
+    def record(
+        self,
+        *,
+        action: str,
+        risk: str,
+        autonomy: str,
+        status: str,
+        args: dict[str, Any] | None = None,
+        source: str = "user",
+        reason: str = "",
+        undo_fn: Callable[[], Any] | None = None,
+        undo_description: str = "",
+    ) -> ActionRecord:
+        redacted_args = redact_secrets(dict(args or {}))
+        with self._lock:
+            rec_id = self._next_id
+            self._next_id += 1
+            rec = ActionRecord(
+                record_id=rec_id,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                action=str(action),
+                risk=str(risk),
+                autonomy=str(autonomy),
+                status=str(status),
+                args=redacted_args if isinstance(redacted_args, dict) else {},
+                source=str(source),
+                reason=str(redact_secrets(reason)),
+                undo_description=str(undo_description or ""),
+                undoable=callable(undo_fn) and status in {"executed", "notified", "allowed"},
+            )
+            self._records.append(rec)
+            if rec.undoable and undo_fn is not None:
+                self._undo_handlers[rec_id] = undo_fn
+            if len(self._records) > self._max_records:
+                dropped = self._records[:-self._max_records]
+                self._records = self._records[-self._max_records:]
+                for old in dropped:
+                    self._undo_handlers.pop(old.record_id, None)
+            return rec
+
+    def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
+        cap = max(1, int(limit))
+        with self._lock:
+            return [r.to_dict() for r in reversed(self._records[-cap:])]
+
+    def undo_by_id(self, record_id: int) -> tuple[bool, str]:
+        with self._lock:
+            target = next((r for r in self._records if r.record_id == record_id), None)
+            if target is None:
+                return False, f"Ação #{record_id} não encontrada no registro."
+            if target.undone:
+                return False, f"Ação '{target.action}' (#{record_id}) já foi desfeita."
+            handler = self._undo_handlers.get(record_id)
+            if not target.undoable or handler is None:
+                return False, f"Ação '{target.action}' (#{record_id}) não possui suporte a desfazer."
+
+        try:
+            handler()
+        except Exception as exc:
+            if self._audit_logger is not None:
+                self._audit_logger.log(
+                    action=target.action,
+                    status="undo_error",
+                    risk=target.risk,
+                    reason=str(exc),
+                    source="undo_journal",
+                    extra={"record_id": record_id},
+                )
+            return False, f"Falha ao desfazer '{target.action}': {exc}"
+
+        with self._lock:
+            target.undone = True
+            target.undone_at = datetime.now(timezone.utc).isoformat()
+            self._undo_handlers.pop(record_id, None)
+
+        desc = target.undo_description or f"ação '{target.action}'"
+        if self._audit_logger is not None:
+            self._audit_logger.log(
+                action=target.action,
+                status="undone",
+                risk=target.risk,
+                args=target.args,
+                reason=f"Desfeito: {desc}",
+                source="undo_journal",
+                extra={"record_id": record_id, "autonomy": target.autonomy},
+            )
+        return True, f"Desfeito: {desc}."
+
+    def undo_last(self) -> tuple[bool, str]:
+        with self._lock:
+            target_id: int | None = None
+            for rec in reversed(self._records):
+                if rec.undoable and not rec.undone and rec.record_id in self._undo_handlers:
+                    target_id = rec.record_id
+                    break
+        if target_id is None:
+            return False, "Não há nenhuma ação recente que possa ser desfeita."
+        return self.undo_by_id(target_id)
+
+
 @dataclass(frozen=True)
 class GuardrailDecision:
     """Outcome of guardrail authorization for an action."""
@@ -680,22 +966,30 @@ class GuardrailDecision:
     status: str
     reason: str
     confirmed: bool | None = None
+    autonomy: str = AUTONOMY_LIVRE
+    notice: str = ""
 
 
 class GuardrailManager:
-    """Applies risk classification, explicit confirmation, emergency stop, and audit logging."""
+    """Applies risk classification, 4 autonomy levels, explicit confirmation, emergency stop, undo, and audit logging."""
 
     def __init__(
         self,
         audit_logger: AuditLogger | None = None,
         emergency_controller: EmergencyStopController | None = None,
         on_confirm: Callable[[str, dict[str, Any]], bool] | None = None,
+        autonomy_policy: AutonomyPolicy | None = None,
+        on_notify: Callable[[str, dict[str, Any], str], None] | None = None,
+        action_journal: UndoJournal | None = None,
     ) -> None:
         self.audit_logger = audit_logger or AuditLogger()
         self.emergency_controller = emergency_controller or EmergencyStopController(
             audit_logger=self.audit_logger
         )
         self.on_confirm = on_confirm
+        self.autonomy_policy = autonomy_policy or AutonomyPolicy()
+        self.on_notify = on_notify
+        self.action_journal = action_journal or UndoJournal(audit_logger=self.audit_logger)
 
     def authorize(
         self,
@@ -704,10 +998,15 @@ class GuardrailManager:
         *,
         untrusted_source: bool = False,
         on_confirm: Callable[[str, dict[str, Any]], bool] | None = None,
+        on_notify: Callable[[str, dict[str, Any], str], None] | None = None,
         source: str = "user",
     ) -> GuardrailDecision:
         safe_args = dict(args or {})
-        risk = classify_action_risk(action_name, args=safe_args, untrusted_source=untrusted_source)
+        risk, autonomy = self.autonomy_policy.resolve(
+            action_name,
+            args=safe_args,
+            untrusted_source=untrusted_source,
+        )
 
         if self.emergency_controller.is_stopped:
             reason = self.emergency_controller.last_reason or "Parada de emergência ativa."
@@ -718,19 +1017,21 @@ class GuardrailManager:
                 args=safe_args,
                 reason=reason,
                 source=source,
+                extra={"autonomy": autonomy},
             )
             return GuardrailDecision(
                 allowed=False,
                 risk=risk,
                 status="interrupted",
                 reason=reason,
+                autonomy=autonomy,
             )
 
-        if risk == RISK_FORBIDDEN:
+        if risk == RISK_FORBIDDEN or autonomy == AUTONOMY_NUNCA:
             reason = (
                 "Ação originada de conteúdo externo não confiável foi bloqueada."
                 if untrusted_source
-                else f"Ação proibida pelos guarda-corpos: '{action_name}'."
+                else f"Ação proibida pelos guarda-corpos (nível 'nunca'): '{action_name}'."
             )
             self.audit_logger.log(
                 action=action_name,
@@ -740,6 +1041,16 @@ class GuardrailManager:
                 reason=reason,
                 source="untrusted" if untrusted_source else source,
                 confirmed=False,
+                extra={"autonomy": AUTONOMY_NUNCA},
+            )
+            self.action_journal.record(
+                action=action_name,
+                risk=risk,
+                autonomy=AUTONOMY_NUNCA,
+                status="blocked",
+                args=safe_args,
+                source="untrusted" if untrusted_source else source,
+                reason=reason,
             )
             return GuardrailDecision(
                 allowed=False,
@@ -747,12 +1058,13 @@ class GuardrailManager:
                 status="blocked",
                 reason=reason,
                 confirmed=False,
+                autonomy=AUTONOMY_NUNCA,
             )
 
-        if risk == RISK_SENSITIVE:
+        if autonomy == AUTONOMY_CONFIRMA:
             confirm_cb = on_confirm or self.on_confirm
             if confirm_cb is None:
-                reason = "Confirmação explícita obrigatória para ação sensível."
+                reason = "Confirmação explícita obrigatória para esta ação (nível 'confirma')."
                 self.audit_logger.log(
                     action=action_name,
                     status="denied",
@@ -761,6 +1073,7 @@ class GuardrailManager:
                     reason=reason,
                     source=source,
                     confirmed=False,
+                    extra={"autonomy": AUTONOMY_CONFIRMA},
                 )
                 return GuardrailDecision(
                     allowed=False,
@@ -768,6 +1081,7 @@ class GuardrailManager:
                     status="denied",
                     reason=reason,
                     confirmed=False,
+                    autonomy=AUTONOMY_CONFIRMA,
                 )
 
             try:
@@ -785,6 +1099,7 @@ class GuardrailManager:
                     reason=reason,
                     source=source,
                     confirmed=False,
+                    extra={"autonomy": AUTONOMY_CONFIRMA},
                 )
                 return GuardrailDecision(
                     allowed=False,
@@ -792,9 +1107,10 @@ class GuardrailManager:
                     status="denied",
                     reason=reason,
                     confirmed=False,
+                    autonomy=AUTONOMY_CONFIRMA,
                 )
 
-            reason = "Ação sensível confirmada explicitamente."
+            reason = "Ação confirmada explicitamente."
             self.audit_logger.log(
                 action=action_name,
                 status="confirmed",
@@ -803,6 +1119,7 @@ class GuardrailManager:
                 reason=reason,
                 source=source,
                 confirmed=True,
+                extra={"autonomy": AUTONOMY_CONFIRMA},
             )
             return GuardrailDecision(
                 allowed=True,
@@ -810,13 +1127,32 @@ class GuardrailManager:
                 status="confirmed",
                 reason=reason,
                 confirmed=True,
+                autonomy=AUTONOMY_CONFIRMA,
+            )
+
+        if autonomy == AUTONOMY_AVISA:
+            notice = f"Aviso: executando '{action_name}' (autonomia 'avisa')."
+            notify_cb = on_notify or self.on_notify
+            if notify_cb is not None:
+                try:
+                    notify_cb(action_name, safe_args, notice)
+                except Exception:
+                    pass
+            return GuardrailDecision(
+                allowed=True,
+                risk=risk,
+                status="notified",
+                reason=notice,
+                autonomy=AUTONOMY_AVISA,
+                notice=notice,
             )
 
         return GuardrailDecision(
             allowed=True,
             risk=risk,
             status="allowed",
-            reason="Ação segura permitida.",
+            reason="Ação segura permitida (autonomia 'livre').",
+            autonomy=AUTONOMY_LIVRE,
         )
 
     def execute(
@@ -827,6 +1163,9 @@ class GuardrailManager:
         *,
         untrusted_source: bool = False,
         on_confirm: Callable[[str, dict[str, Any]], bool] | None = None,
+        on_notify: Callable[[str, dict[str, Any], str], None] | None = None,
+        undo_fn: Callable[[], Any] | None = None,
+        undo_description: str = "",
         source: str = "user",
     ) -> Any:
         safe_args = dict(args or {})
@@ -835,6 +1174,7 @@ class GuardrailManager:
             safe_args,
             untrusted_source=untrusted_source,
             on_confirm=on_confirm,
+            on_notify=on_notify,
             source=source,
         )
         if not decision.allowed:
@@ -856,6 +1196,16 @@ class GuardrailManager:
                 reason=str(exc),
                 source=source,
                 confirmed=decision.confirmed,
+                extra={"autonomy": decision.autonomy},
+            )
+            self.action_journal.record(
+                action=action_name,
+                risk=decision.risk,
+                autonomy=decision.autonomy,
+                status="error",
+                args=safe_args,
+                source=source,
+                reason=str(exc),
             )
             raise
 
@@ -867,5 +1217,23 @@ class GuardrailManager:
             reason=decision.reason,
             source=source,
             confirmed=decision.confirmed,
+            extra={"autonomy": decision.autonomy, "undoable": callable(undo_fn)},
+        )
+        self.action_journal.record(
+            action=action_name,
+            risk=decision.risk,
+            autonomy=decision.autonomy,
+            status="executed",
+            args=safe_args,
+            source=source,
+            reason=decision.reason,
+            undo_fn=undo_fn,
+            undo_description=undo_description,
         )
         return result
+
+    def undo_last(self) -> tuple[bool, str]:
+        return self.action_journal.undo_last()
+
+    def list_action_records(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.action_journal.list_recent(limit=limit)

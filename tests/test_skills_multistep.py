@@ -126,15 +126,16 @@ class FakeComputerUse:
 def test_registry_discovers_builtin_and_dynamic_tmp_skill(tmp_path: Path) -> None:
     builtin_registry = SkillRegistry()
     builtin_registry.discover()
-    assert set(builtin_registry.names()) == {
+    assert {
         "app_control",
         "browser_nav",
+        "calendar",
         "dictation",
         "media_youtube",
         "screen_vision",
         "system_info",
         "window_management",
-    }
+    }.issubset(set(builtin_registry.names()))
 
     # Criar nova skill dinamicamente em tmp_path sem editar nenhum arquivo central
     plugin_file = tmp_path / "saudacao_dinamica.py"

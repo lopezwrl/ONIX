@@ -96,6 +96,8 @@ class FloatingOrbWindow(QWidget):
     continuous_mode_toggled = pyqtSignal(bool)
     text_command_submitted = pyqtSignal(str, bool)
     chat_message_received = pyqtSignal(str, str)
+    reply_mode_received = pyqtSignal(bool)
+    reply_mode_toggled = pyqtSignal(bool)
     quit_requested = pyqtSignal()
 
     def __init__(
@@ -175,7 +177,9 @@ class FloatingOrbWindow(QWidget):
         owner_name = str(profile.get("owner_name") or "Loreny")
         self.quick_chat = QuickChatDrawer(assistant_name=assistant_name, owner_name=owner_name)
         self.quick_chat.message_submitted.connect(self._on_quick_chat_submit)
+        self.quick_chat.speak_mode_changed.connect(self.reply_mode_toggled.emit)
         self.chat_message_received.connect(self.quick_chat.append_message)
+        self.reply_mode_received.connect(self._apply_reply_mode)
 
         self._move_to_corner()
         self._update_tooltip()
@@ -229,6 +233,11 @@ class FloatingOrbWindow(QWidget):
             f"{name}: {label}{suffix}\n"
             "Clique: abrir campo de comando | Duplo clique: falar agora | Botão direito: menu"
         )
+
+    def _apply_reply_mode(self, speak_replies: bool) -> None:
+        self.quick_chat.set_speak_replies(speak_replies)
+        if not speak_replies and not self.quick_chat.is_open:
+            self.quick_chat.animate_open(self.frameGeometry())
 
     def toggle_quick_chat(self) -> None:
         if self.quick_chat.is_open:
@@ -553,7 +562,20 @@ class FloatingOrbWindow(QWidget):
         if resp.get("status") != "ok":
             QMessageBox.warning(self, "Histórico", str(resp.get("reply", "Erro ao carregar histórico.")))
             return
-        dlg = HistoryDialog(resp.get("entries", []), parent=self)
+        dlg = HistoryDialog(
+            resp.get("entries", []),
+            parent=self,
+            actions=resp.get("actions", []),
+            on_undo=lambda: self.brain_client.request(
+                {
+                    "type": "command",
+                    "text": "desfaz isso",
+                    "confidence": 1.0,
+                    "speakerVerified": True,
+                    "actorRole": "owner",
+                }
+            ),
+        )
         dlg.exec()
 
     def _toggle_integration(self, name: str) -> None:

@@ -21,6 +21,9 @@ import {
 } from "./clarification.js";
 import { ProactiveScheduler } from "./proactive_scheduler.js";
 import { AutonomyPolicy } from "./autonomy_policy.js";
+import { BackgroundTaskManager } from "./background_tasks.js";
+import { closeCandidateProcesses } from "../plugins/process_advisor.js";
+import { resolveProfileIdentity } from "./system_profile.js";
 import { performUndo } from "./undo_manager.js";
 import { runMultiActionWorkflow } from "./workflow_runner.js";
 import { getSessionSuggestion, recordWorkspaceItem } from "../plugins/workspace_memory.js";
@@ -49,7 +52,7 @@ export class CommandRouter {
     pendingRequestTtlMs = PENDING_REQUEST_TTL_MS,
     geminiRetryOptions = {},
   }) {
-    this.config = config;
+    this.config = resolveProfileIdentity(config || {});
     this.rootDir = rootDir;
     this.db = db;
     this.security = security;
@@ -76,6 +79,16 @@ export class CommandRouter {
       lastActionAt: null,
     };
     this.notifications = [];
+    this.backgroundTasks = new BackgroundTaskManager({
+      maxConcurrent: 2,
+      onComplete: (job) => {
+        const msg =
+          job.status === "completed"
+            ? `Tarefa #${job.id} concluída em segundo plano (${job.label}): ${job.resultReply}`
+            : `Tarefa #${job.id} falhou em segundo plano (${job.label}): ${job.error}`;
+        this.notifications.push(msg);
+      },
+    });
     this.conversationHistory = [];
     this.recentGreetings = [];
     this._lastHealthAlertAt = 0;
@@ -84,6 +97,11 @@ export class CommandRouter {
     this._pendingSessionRestore = false;
     this._pendingMemoryCapture = false;
     this._pendingForgetAll = false;
+    this.callActionFn = null;
+    this.processScannerFn = null;
+    this.processCloseFn = null;
+    this._pendingWhatsAppCall = null;
+    this._pendingProcessCleanup = null;
     this._pendingClarification = null;
 
     this.integrationState = new Map([
@@ -139,12 +157,27 @@ export class CommandRouter {
     const id = msg?.id;
     const type = msg?.type;
 
+    if (type === "incoming_call") {
+      const caller = String(msg.caller || "contato desconhecido").trim();
+      this._pendingWhatsAppCall = {
+        app: String(msg.app || "whatsapp"),
+        caller,
+        detectedAt: Date.now(),
+      };
+      const alert = `Chamada recebida no WhatsApp de ${caller}. Deseja atender ou recusar?`;
+      this.notifications.push(alert);
+      this.db.logAudit?.("whatsapp_incoming_call", { caller });
+      return { id, status: "ok", reply: alert, pendingCall: this._pendingWhatsAppCall };
+    }
+
     if (type === "history_list") {
       if (msg.actorRole === "guest") {
         return { id, status: "denied", actorRole: "guest", reply: buildGuestBlockedReply("memory") };
       }
-      const entries = this.db.getRecentHistory(Math.min(200, Number(msg.limit || 50)));
-      return { id, status: "ok", entries };
+      const limit = Math.min(200, Number(msg.limit || 50));
+      const entries = this.db.getRecentHistory(limit);
+      const actions = typeof this.db.listActionJournal === "function" ? this.db.listActionJournal(limit) : [];
+      return { id, status: "ok", entries, actions };
     }
 
     if (type === "memory_list") {
@@ -226,8 +259,9 @@ export class CommandRouter {
           if (suggestion) {
             this._pendingSessionRestore = true;
             this.proactiveScheduler.recordInterruption(now, "session_restore");
+            const owner = this.config?.profile?.owner_name || "Usuário";
             this.notifications.push(
-              `Loreny, vi que antes você estava mexendo em ${suggestion}. Quer que eu abra tudo de novo?`
+              `${owner}, vi que antes você estava mexendo em ${suggestion}. Quer que eu abra tudo de novo?`
             );
           }
         }
@@ -240,7 +274,8 @@ export class CommandRouter {
           const predicted = predictUpcomingRoutines(this.db, now, { maxResults: 1 });
           if (predicted.length > 0) {
             this.proactiveScheduler.recordInterruption(now, "routine_hint");
-            this.notifications.push(`Loreny, ${predicted[0].prompt}`);
+            const owner = this.config?.profile?.owner_name || "Usuário";
+            this.notifications.push(`${owner}, ${predicted[0].prompt}`);
           }
         }
       }
@@ -413,7 +448,12 @@ export class CommandRouter {
     let cleanText = fixPhoneticStt(text);
     if (this._pendingClarification) {
       const pending = this._pendingClarification;
-      this._pendingClarification = null;
+      this.callActionFn = null;
+    this.processScannerFn = null;
+    this.processCloseFn = null;
+    this._pendingWhatsAppCall = null;
+    this._pendingProcessCleanup = null;
+    this._pendingClarification = null;
       if (Date.now() - pending.createdAt <= CLARIFICATION_TTL_MS) {
         if (isClarificationCancel(cleanText)) {
           return { id, status: "ok", reply: "Tudo bem, cancelei." };
@@ -455,6 +495,50 @@ export class CommandRouter {
       }
       return { id, status: "ok", reply: "Tudo bem, mantive suas memórias salvas." };
     }
+    if (this._pendingProcessCleanup && Date.now() - this._pendingProcessCleanup.createdAt < 60_000) {
+      const normProc = normalizeText(cleanText);
+      const confirmed = /^(sim|pode fechar|fecha|fechar|confirmo|confirma|ok|claro)\b/.test(normProc);
+      const denied = /^(nao|cancelar|cancela|deixa|manter|negativo)\b/.test(normProc);
+      if (confirmed || denied) {
+        const pending = this._pendingProcessCleanup;
+        this._pendingProcessCleanup = null;
+        if (denied) {
+          return { id, status: "ok", reply: "Combinado, mantive todos os processos abertos." };
+        }
+        const closer = this.processCloseFn || closeCandidateProcesses;
+        const result = await closer(pending.candidates, { dryRun: this.dryRun });
+        const reply = result.closed.length
+          ? `Fechei ${result.closed.length} processo(s) desnecessário(s): ${result.closed.join(", ")}.`
+          : "Não foi possível fechar os processos selecionados (talvez já tenham sido encerrados ou exijam permissão de administrador).";
+        this.db.logActionJournal?.({
+          actionName: "process_advisor_close",
+          autonomyLevel: "confirma",
+          status: "ok",
+          summary: reply,
+          args: { closed: result.closed },
+        });
+        return { id, status: "ok", closed: result.closed, skipped: result.skipped, reply };
+      }
+    }
+    if (this._pendingWhatsAppCall && Date.now() - this._pendingWhatsAppCall.detectedAt < 45_000) {
+      const normCall = normalizeText(cleanText);
+      const wantsAnswer = /^(atender|atende|pode atender|atenda|sim|aceitar|aceita)\b/.test(normCall);
+      const wantsDecline = /^(recusar|recusa|rejeitar|rejeita|desligar|desliga|nao|ignorar|ignora)\b/.test(normCall);
+      if (wantsAnswer || wantsDecline) {
+        const callPlugin = this.pluginRegistry.get?.("whatsapp_call");
+        this._pendingWhatsAppCall = null;
+        if (callPlugin) {
+          return this._executePlugin({
+            id,
+            commandId,
+            plugin: callPlugin,
+            args: { action: wantsAnswer ? "answer" : "decline" },
+            matchedPhrase: wantsAnswer ? "atender chamada" : "recusar chamada",
+            rawTranscript: cleanText,
+          });
+        }
+      }
+    }
     if (this._pendingSessionRestore) {
       this._pendingSessionRestore = false;
       const normReply = normalizeText(cleanText);
@@ -485,7 +569,8 @@ export class CommandRouter {
         };
       }
     }
-    const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
+    const offlineOnly = Boolean(this.config?.privacy?.offline_only);
+    const canUseGemini = !offlineOnly && this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
     const match = matchPluginByPhrase(cleanText, this.pluginRegistry);
     const normClean = stripWakePrefix(fixPhoneticStt(cleanText));
     const isDirectLocalPlugin = Boolean(
@@ -493,7 +578,19 @@ export class CommandRouter {
         (match.plugin?.name === "personal_memory" ||
           match.plugin?.name === "proactive_control" ||
           match.plugin?.name === "action_history" ||
-          match.plugin?.name === "document_search")
+          match.plugin?.name === "document_search" ||
+          match.plugin?.name === "offline_mode" ||
+          match.plugin?.name === "memory_backup" ||
+          match.plugin?.name === "reply_mode" ||
+          match.plugin?.name === "web_research" ||
+          match.plugin?.name === "media_collector" ||
+          match.plugin?.name === "background_jobs" ||
+          match.plugin?.name === "project_analyst" ||
+          match.plugin?.name === "whatsapp_call" ||
+          match.plugin?.name === "hotel_research" ||
+          match.plugin?.name === "process_advisor" ||
+          match.plugin?.name === "site_audit" ||
+          match.plugin?.name === "self_diagnostics")
     );
     const isExactOrShortOffline = Boolean(
       match &&
@@ -645,6 +742,14 @@ export class CommandRouter {
         rawTranscript: text,
         suggestedReply: local.action.reply,
       });
+    }
+
+    if (offlineOnly) {
+      return {
+        id,
+        status: "offline",
+        reply: "Modo offline ativo: apenas comandos locais básicos estão disponíveis no momento.",
+      };
     }
 
     return {
@@ -965,7 +1070,8 @@ export class CommandRouter {
         });
         return { id, status: "denied", actorRole: "guest", reply };
       }
-      const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
+      const offlineOnly = Boolean(this.config?.privacy?.offline_only);
+      const canUseGemini = !offlineOnly && this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
       if (normClean === normalizeText(match.matchedPhrase) || !canUseGemini) {
         return this._executeGuestPlugin({
           id,
@@ -978,7 +1084,8 @@ export class CommandRouter {
       }
     }
 
-    const canUseGemini = this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
+    const offlineOnly = Boolean(this.config?.privacy?.offline_only);
+    const canUseGemini = !offlineOnly && this.isIntegrationEnabled("gemini") && Boolean(process.env.GEMINI_API_KEY);
     if (canUseGemini) {
       const guestRegistry = filterPluginRegistryForGuest(this.pluginRegistry);
       const gem = await interpretWithGemini({
@@ -1245,6 +1352,10 @@ export class CommandRouter {
       systemProfile: this.systemProfile,
       sessionState: this.sessionState,
       proactiveScheduler: this.proactiveScheduler,
+      backgroundTasks: this.backgroundTasks,
+      pluginRegistry: this.pluginRegistry,
+      callActionFn: this.callActionFn,
+      processScannerFn: this.processScannerFn,
       undoLastAction: () => this.undoLastAction(),
       setAutonomyLevel: (actionName, level) => {
         const target = this.pluginRegistry.get?.(String(actionName).trim());
@@ -1270,6 +1381,11 @@ export class CommandRouter {
         this._pendingMemoryCapture = true;
       } else if (res?.memoryAction === "await_forget_all_confirm") {
         this._pendingForgetAll = true;
+      } else if (Array.isArray(res?.pendingProcessCleanup) && res.pendingProcessCleanup.length > 0) {
+        this._pendingProcessCleanup = {
+          candidates: res.pendingProcessCleanup,
+          createdAt: Date.now(),
+        };
       }
       if (!this.dryRun && (res?.url || args?.url)) {
         recordWorkspaceItem(this.rootDir, {
@@ -1424,8 +1540,9 @@ export class CommandRouter {
     const freeMb = Math.round(os.freemem() / 1048576);
     if (freeMb > 0 && freeMb < 350) {
       this._lastHealthAlertAt = nowMs;
+      const owner = this.config?.profile?.owner_name || "Usuário";
       this.notifications.push(
-        `Loreny, a memória livre está baixa, com ${freeMb} megabytes. Quer que eu feche alguma aba ou limpe arquivos temporários?`
+        `${owner}, a memória livre está baixa, com ${freeMb} megabytes. Quer que eu feche alguma aba ou limpe arquivos temporários?`
       );
     }
   }

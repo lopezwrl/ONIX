@@ -131,6 +131,37 @@ export function performUndo(entry, { db, cancelTimers, proactiveScheduler, setIn
       return { ok: false, reply: "O arquivo não existe mais ou não pode ser removido automaticamente." };
     }
 
+    case "media_collector_cleanup": {
+      const files = Array.isArray(payload.files) ? payload.files : [];
+      const folderPath = String(payload.folderPath || "").trim();
+      let removed = 0;
+      for (const f of files) {
+        try {
+          if (f && fs.existsSync(f)) {
+            fs.unlinkSync(f);
+            removed += 1;
+          }
+        } catch {
+          // ignore individual file errors
+        }
+      }
+      if (payload.createdFolder && folderPath && fs.existsSync(folderPath)) {
+        try {
+          const remaining = fs.readdirSync(folderPath);
+          if (remaining.length === 0) {
+            fs.rmdirSync(folderPath);
+          }
+        } catch {
+          // keep non-empty folder
+        }
+      }
+      db?.markActionUndone?.(entry.id, `Removidos ${removed} arquivo(s) e pasta criada`);
+      return {
+        ok: true,
+        reply: `Desfeito: removi ${removed} foto(s) baixada(s)${payload.createdFolder ? ` e a pasta "${path.basename(folderPath)}"` : ""}.`,
+      };
+    }
+
     default:
       return { ok: false, reply: `Tipo de desfazer não suportado: ${entry.undo_type}.` };
   }

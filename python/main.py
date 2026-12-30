@@ -563,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                 gemini_stt=gemini_stt,  # type: ignore[arg-type]
                 emergency_controller=emergency_controller,
                 on_chat_message=lambda role, text: orb.chat_message_received.emit(role, text),
+                on_reply_mode_changed=lambda speak: orb.reply_mode_received.emit(speak),
                 face_verifier=face_verifier,  # type: ignore[arg-type]
             )
             state["pipeline"] = pipeline
@@ -571,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
             orb.voice_lock_toggled.connect(pipeline.set_enforce_verification)
             orb.continuous_mode_toggled.connect(pipeline.set_continuous_mode)
             orb.text_command_submitted.connect(pipeline.submit_text_command)
+            orb.reply_mode_toggled.connect(pipeline.set_speak_replies)
             pipeline.start()
 
     init_bridge.ready.connect(_on_init_ready)

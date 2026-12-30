@@ -83,6 +83,7 @@ class VoskEngine:
                 seen_ep.add(n)
                 self.emergency_phrases_grammar.append(g)
                 self.emergency_phrases.append(n)
+        self.emergency_exact_words: tuple[str, ...] = ("para", "pare")
         self.openwakeword_model_path = Path(openwakeword_model_path) if openwakeword_model_path else None
 
         self._model: Any = None
@@ -111,8 +112,13 @@ class VoskEngine:
             grammar_words.append(ww)
             for ep in self.emergency_phrases_grammar:
                 grammar_words.append(f"{ww} {ep}")
+            for ew in self.emergency_exact_words:
+                grammar_words.append(f"{ww} {ew}")
         grammar_words.extend(self.emergency_phrases_grammar)
-        reserved = set(self.wake_words) | set(self.emergency_phrases)
+        for ew in self.emergency_exact_words:
+            if ew not in grammar_words:
+                grammar_words.append(ew)
+        reserved = set(self.wake_words) | set(self.emergency_phrases) | set(self.emergency_exact_words)
         for d in _WAKE_DISTRACTORS:
             if normalize_pt(d) not in reserved and d not in grammar_words:
                 grammar_words.append(d)
@@ -153,6 +159,17 @@ class VoskEngine:
         pcm16 = (clipped * 32767.0).astype(np.int16)
         return pcm16.tobytes()
 
+    def _matches_emergency(self, text: str, *, allow_bare_exact: bool) -> bool:
+        if any(ep in text for ep in self.emergency_phrases):
+            return True
+        if allow_bare_exact and text in self.emergency_exact_words:
+            return True
+        return any(
+            text == f"{ww} {ew}"
+            for ww in self.wake_words
+            for ew in self.emergency_exact_words
+        )
+
     def process_wake_chunk(self, audio_float32: np.ndarray) -> str | None:
         """Feed audio while sleeping. Returns 'emergency', 'wake', or None."""
         if self._wake_rec is None:
@@ -165,7 +182,7 @@ class VoskEngine:
             self._partial_wake_hits = 0
             if not text:
                 return None
-            if any(ep in text for ep in self.emergency_phrases):
+            if self._matches_emergency(text, allow_bare_exact=True):
                 self.reset_wake()
                 return "emergency"
             tokens = text.split()
@@ -181,7 +198,7 @@ class VoskEngine:
             self._last_partial_wake = ""
             self._partial_wake_hits = 0
             return None
-        if any(ep in partial for ep in self.emergency_phrases):
+        if self._matches_emergency(partial, allow_bare_exact=False):
             self.reset_wake()
             return "emergency"
         tokens = partial.split()

@@ -1,4 +1,4 @@
-import { execFile as nodeExecFile } from "node:child_process";
+import { execFile as nodeExecFile, spawn } from "node:child_process";
 import path from "node:path";
 
 const PROTECTED_RE =
@@ -62,7 +62,10 @@ export function openUrlInBrowser(url, ctx = {}, execFn = nodeExecFile) {
     return false;
   }
   const profile = ctx?.systemProfile || {};
-  const browserPath = profile.defaultBrowserPath || profile.installedBrowsers?.brave;
+  const installedList = Object.values(profile.installedBrowsers || {}).filter(Boolean);
+  const browserPath = profile.defaultBrowserPath || installedList[0] || null;
+  const isFirefox = Boolean(browserPath && /firefox/i.test(path.basename(browserPath)));
+  const newWinFlag = isFirefox ? "-new-window" : "--new-window";
 
   if (ctx?.reuseTab && getPlatform(ctx) === "win32") {
     const titleHint = String(ctx?.reuseTitleHint || "").replace(/[^a-zA-Z0-9À-ÿ _|-]/g, "").trim();
@@ -94,8 +97,45 @@ export function openUrlInBrowser(url, ctx = {}, execFn = nodeExecFile) {
     return true;
   }
 
+  const keepFocus = ctx?.background || ctx?.config?.ui?.keep_focus_on_browser_open !== false;
+  const wantsDedicatedWindow = Boolean(ctx?.newWindow || keepFocus);
+  const browserArgs = wantsDedicatedWindow ? [newWinFlag, safeUrl] : [safeUrl];
+
+  if (keepFocus && getPlatform(ctx) === "win32") {
+    const safeEscapedUrl = safeUrl.replace(/'/g, "''");
+    const launchCmd = browserPath
+      ? `Start-Process -FilePath '${browserPath.replace(/'/g, "''")}' -ArgumentList '${newWinFlag}','${safeEscapedUrl}' -WindowStyle Minimized`
+      : `Start-Process -FilePath '${safeEscapedUrl}' -WindowStyle Minimized`;
+    const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinFocusKeep {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+$prev = [WinFocusKeep]::GetForegroundWindow()
+${launchCmd}
+Start-Sleep -Milliseconds 250
+if ($prev -ne [IntPtr]::Zero) { [void][WinFocusKeep]::SetForegroundWindow($prev) }
+`;
+    execFn(
+      "powershell.exe",
+      ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+      { shell: false, windowsHide: true },
+      () => {}
+    );
+    return true;
+  }
+
   if (browserPath) {
-    execFn(browserPath, [safeUrl], { shell: false, windowsHide: false }, () => {});
+    if (execFn === nodeExecFile) {
+      const child = spawn(browserPath, browserArgs, { detached: true, stdio: "ignore", shell: false, windowsHide: false });
+      child.unref();
+    } else {
+      execFn(browserPath, browserArgs, { shell: false, windowsHide: false }, () => {});
+    }
     return true;
   }
   if (getPlatform(ctx) === "win32") {
@@ -107,5 +147,7 @@ export function openUrlInBrowser(url, ctx = {}, execFn = nodeExecFile) {
     );
     return true;
   }
-  return false;
+  const opener = getPlatform(ctx) === "darwin" ? "open" : "xdg-open";
+  execFn(opener, [safeUrl], { shell: false }, () => {});
+  return true;
 }

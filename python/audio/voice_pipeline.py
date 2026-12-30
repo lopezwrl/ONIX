@@ -52,6 +52,8 @@ FAST_VOSK_PHRASES = (
     "mutar som",
     "por hoje e so",
     "silencio total",
+    "para",
+    "pare",
     "para tudo",
     "pare tudo",
     "cancelar tudo",
@@ -168,6 +170,7 @@ class VoicePipeline:
         gemini_live: GeminiLiveAssistant | None = None,
         emergency_controller: EmergencyStopController | None = None,
         on_chat_message: Callable[[str, str], None] | None = None,
+        on_reply_mode_changed: Callable[[bool], None] | None = None,
         face_verifier: FaceVerifier | None = None,
     ) -> None:
         self.config = config
@@ -186,6 +189,8 @@ class VoicePipeline:
         self.on_quit_app = on_quit_app
         self.emergency_controller = emergency_controller
         self.on_chat_message = on_chat_message
+        self.on_reply_mode_changed = on_reply_mode_changed
+        self._chat_only_mode = False
 
         stt_cfg = config.get("stt", {})
         self.listen_timeout_sec = float(stt_cfg.get("listen_timeout_sec", 25.0))
@@ -576,6 +581,10 @@ class VoicePipeline:
             except Exception:
                 pass
 
+    def set_speak_replies(self, speak: bool) -> None:
+        """Toggle between speaking replies (default) and silent chat-only replies."""
+        self._chat_only_mode = not bool(speak)
+
     def _deliver_reply(
         self,
         text: str,
@@ -586,7 +595,8 @@ class VoicePipeline:
         if not text:
             self.on_state(final_state)
             return False
-        if not speak_reply:
+        effective_speak = bool(speak_reply) and not self._chat_only_mode
+        if not effective_speak:
             self._emit_chat("assistant", text)
             self.on_state(final_state)
             self._last_user_activity_at = time.monotonic()
@@ -928,6 +938,18 @@ class VoicePipeline:
             )
 
         ctrl = resp.get("controlAction")
+        if ctrl == "reply_chat_only":
+            self._chat_only_mode = True
+            if self.on_reply_mode_changed is not None:
+                self.on_reply_mode_changed(False)
+            next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
+            return self._deliver_reply(reply, final_state=next_st, speak_reply=False)
+        if ctrl == "reply_voice_on":
+            self._chat_only_mode = False
+            if self.on_reply_mode_changed is not None:
+                self.on_reply_mode_changed(True)
+            next_st = OrbState.LISTENING if self._continuous_mode.is_set() else OrbState.SLEEPING
+            return self._deliver_reply(reply, final_state=next_st, speak_reply=True)
         if ctrl == "continuous_on":
             self._continuous_mode.set()
             return self._deliver_reply(reply, final_state=OrbState.LISTENING, speak_reply=speak_reply)

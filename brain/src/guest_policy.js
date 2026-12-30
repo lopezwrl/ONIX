@@ -23,6 +23,7 @@ const FILE_KEYWORDS =
   /\b(arquivo|arquivos|pasta|pastas|documento|documentos|area\s+de\s+trabalho|desktop|downloads|projeto|projetos|repositorio|github|terminal)\b/;
 const CALENDAR_KEYWORDS =
   /\b(minha\s+agenda|meus?\s+compromissos?|google\s+agenda|marcar\s+compromisso|agendar)\b/;
+const MCP_KEYWORDS = /\b(mcp|servidores?\s+mcp|ferramentas?\s+mcp)\b/;
 
 export function isPluginAllowedForGuest(pluginName, args = {}) {
   const name = String(pluginName || "").trim();
@@ -44,6 +45,7 @@ export function detectGuestBlockedDomain(normalizedTranscript) {
   if (EMAIL_KEYWORDS.test(text)) return "email";
   if (FILE_KEYWORDS.test(text)) return "files";
   if (CALENDAR_KEYWORDS.test(text)) return "calendar";
+  if (MCP_KEYWORDS.test(text)) return "mcp";
   return "";
 }
 
@@ -60,6 +62,9 @@ export function buildGuestBlockedReply(domainOrPlugin = "") {
   }
   if (tag === "calendar" || tag === "briefing") {
     return "Modo visitante ativo: a agenda e o resumo pessoal são restritos ao dono.";
+  }
+  if (tag === "mcp") {
+    return "Modo visitante ativo: ferramentas MCP são restritas ao dono.";
   }
   return "Modo visitante ativo: apenas o dono pode acessar memória, e-mail, arquivos ou ações do sistema. Posso ajudar com horas, cálculos, clima ou perguntas gerais.";
 }

@@ -12,7 +12,8 @@ import { TelegramBotBridge } from "./integrations/telegram_bot.js";
 import { loadPlugins } from "./plugins_loader.js";
 import { CommandRouter } from "./router.js";
 import { SecurityGuard, timingSafeTokenEqual } from "./security.js";
-import { detectSystemProfile } from "./system_profile.js";
+import { detectSystemProfile, syncEnvironmentToMemory } from "./system_profile.js";
+import { WhatsAppCallMonitor } from "./whatsapp_call_monitor.js";
 
 function makeRemotePinVerifier(storedHash = process.env.ASSISTENTE_PIN_HASH) {
   return (pin) => {
@@ -91,6 +92,17 @@ export async function startBrainServer({
     telegramBot.start();
   }
 
+  const callMonitorCfg = config?.integrations?.whatsapp_calls || {};
+  const whatsappCallMonitor = new WhatsAppCallMonitor({
+    pollIntervalMs: Number(callMonitorCfg.poll_interval_ms ?? 3000),
+    onIncomingCall: (call) => {
+      router.handleMessage({ id: `call-${Date.now()}`, type: "incoming_call", ...call }).catch(() => {});
+    },
+  });
+  if (callMonitorCfg.enabled !== false && process.platform === "win32") {
+    whatsappCallMonitor.start();
+  }
+
   let mobilePwa = null;
   const pwaCfg = config?.integrations?.mobile_pwa || {};
   const pwaToken = process.env.MOBILE_PWA_TOKEN;
@@ -157,10 +169,11 @@ export async function startBrainServer({
     httpServer.listen(port, host);
   });
 
-  // Populate installed apps/browser asynchronously so Python WebSocket connects immediately (<100ms)
+  // Populate installed apps/browser/projects asynchronously and sync non-sensitive context to encrypted memory
   const profilePromise = detectSystemProfile()
     .then((prof) => {
       router.systemProfile = prof;
+      syncEnvironmentToMemory(db, prof);
     })
     .catch(() => {});
 
@@ -175,6 +188,7 @@ export async function startBrainServer({
     async close() {
       await profilePromise.catch(() => {});
       telegramBot.stop();
+      whatsappCallMonitor.stop();
       if (mobilePwa) await mobilePwa.close();
       for (const client of wss.clients) {
         client.close();

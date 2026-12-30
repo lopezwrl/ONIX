@@ -12,6 +12,11 @@ export class EncryptedDatabase {
       throw new Error("Chave de criptografia do banco ausente ou muito curta.");
     }
     this.dbPath = path.resolve(dbPath);
+    Object.defineProperty(this, "_backupKey", {
+      value: String(encryptionKey),
+      enumerable: false,
+      writable: false,
+    });
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
 
     this.db = new Database(this.dbPath);

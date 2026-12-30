@@ -21,6 +21,15 @@ export default {
   name: "open_browser",
   description: "Abre sites permitidos (YouTube Music, YouTube, Gmail, GitHub) ou busca música/pesquisa no Brave.",
   phrases: [
+    "abrir uma nova aba",
+    "abre uma nova aba",
+    "abra uma nova aba",
+    "abrir nova aba",
+    "abre nova aba",
+    "abra nova aba",
+    "abrir aba em segundo plano",
+    "abrir nova janela",
+    "abre uma nova janela",
     "abrir navegador",
     "abra o navegador",
     "abre o navegador",
@@ -67,6 +76,8 @@ export default {
       site: { type: "string", maxLength: 40 },
       query: { type: "string", maxLength: 200 },
       newTab: { type: "boolean" },
+      newWindow: { type: "boolean" },
+      background: { type: "boolean" },
     },
   },
   async execute(args, ctx) {
@@ -152,6 +163,9 @@ export default {
 
     const profile = ctx.systemProfile || {};
     const wantsNewTab = Boolean(args?.newTab) || /\b(nova\s+aba|em\s+outra\s+aba|outra\s+aba)\b/i.test(norm);
+    const wantsBackground = Boolean(args?.background) || /\b(segundo\s+plano|em\s+background)\b/i.test(norm);
+    const wantsNewWindow =
+      Boolean(args?.newWindow) || wantsBackground || /\b(nova\s+janela|para\s+ele|pra\s+ele)\b/i.test(norm);
     const tabCategory = isMusicPlay
       ? "music"
       : url.includes("google.com/search")
@@ -164,23 +178,33 @@ export default {
         : label;
 
     const tabsMap = ctx.sessionState?.reusableTabs || (ctx.sessionState ? (ctx.sessionState.reusableTabs = {}) : null);
-    const canReuse = !wantsNewTab && Boolean(tabsMap?.[tabCategory]);
+    const canReuse = !wantsNewTab && !wantsNewWindow && Boolean(tabsMap?.[tabCategory]);
     openUrlInBrowser(url, {
       ...ctx,
       reuseTab: canReuse,
       reuseTitleHint,
+      newWindow: wantsNewWindow,
+      background: wantsBackground,
     });
     if (tabsMap) {
       tabsMap[tabCategory] = true;
     }
 
     const browserName = profile.defaultBrowser || "navegador padrão";
-    const reuseSuffix = canReuse ? " (na mesma aba)" : "";
+    const modeSuffix = wantsBackground
+      ? " (em segundo plano)"
+      : wantsNewWindow
+        ? " (em uma nova janela)"
+        : canReuse
+          ? " (na mesma aba)"
+          : "";
     return {
       status: "ok",
       reusedTab: canReuse,
+      newWindow: wantsNewWindow,
+      background: wantsBackground,
       ...(isMusicPlay ? { controlAction: "media_started" } : {}),
-      reply: `Abrindo ${label} no ${browserName}${reuseSuffix}.`,
+      reply: `Abrindo ${label} no ${browserName}${modeSuffix}.`,
     };
   },
 };

@@ -68,7 +68,7 @@ export default {
             execFn
           );
           if (fgRes.ok && isProtectedTarget(fgRes.stdout)) {
-            return { status: "ok", reply: "Não vou fechar minha própria janela, Loreny." };
+            return { status: "ok", reply: `Não vou fechar minha própria janela, ${ctx.config?.profile?.owner_name || "Usuário"}.` };
           }
         }
 
@@ -109,7 +109,7 @@ export default {
         if (action === "close_tab" || action === "close_window") {
           const fgRes = await execFileSafe("xdotool", ["getactivewindow", "getwindowname"], { timeout: 4000 }, execFn);
           if (fgRes.ok && isProtectedTarget(fgRes.stdout)) {
-            return { status: "ok", reply: "Não vou fechar minha própria janela, Loreny." };
+            return { status: "ok", reply: `Não vou fechar minha própria janela, ${ctx.config?.profile?.owner_name || "Usuário"}.` };
           }
         }
 
@@ -203,7 +203,7 @@ export default {
       );
     });
     if (out.includes("SELF_PROTECTED")) {
-      return { status: "ok", reply: "Não vou fechar minha própria janela, Loreny." };
+      return { status: "ok", reply: `Não vou fechar minha própria janela, ${ctx.config?.profile?.owner_name || "Usuário"}.` };
     }
     return { status: "ok", reply: replies[action] || "Feito." };
   },

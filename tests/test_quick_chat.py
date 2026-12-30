@@ -107,6 +107,26 @@ def test_minimal_command_bar_open_drag_confirm_and_close(qapp: QApplication) -> 
 
         drawer.reset_position(QRect(900, 620, 106, 106))
         assert drawer._custom_pos is None
+
+        # Silent chat mode: toggles speak_replies=False, expands upward (never clips below screen), SVG-only buttons
+        for btn in (drawer._send_btn, drawer._chat_toggle_btn, drawer._mute_btn, drawer._close_btn):
+            assert btn.text() == ""
+            assert not btn.icon().isNull()
+
+        bottom_before = drawer.pos().y() + drawer.height()
+        drawer.set_speak_replies(False)
+        assert drawer.speak_replies is False
+        assert drawer.chat_expanded is True
+        bounds = drawer._current_screen_bounds()
+        assert drawer.pos().y() + drawer.height() <= bounds.bottom()
+        assert drawer.pos().y() <= bottom_before - drawer.height() + 20
+        drawer._input.setText("o que você sabe sobre mim?")
+        drawer._on_send_clicked()
+        assert submitted[-1] == ("o que você sabe sobre mim?", False)
+        drawer.append_message("assistant", "Você prefere café sem açúcar.")
+        plain = drawer._chat_view.toPlainText()
+        assert "o que você sabe sobre mim?" in plain
+        assert "Você prefere café sem açúcar." in plain
     finally:
         drawer.close()
 

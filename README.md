@@ -132,9 +132,10 @@ O relatório detalhado fica salvo em `logs/doctor.log`.
   - *"Abre o YouTube, procura lo-fi e coloca para tocar"*
   - *"Abre o YouTube Music, pesquisa jazz e coloca para tocar"*
   - *"Abre o bloco de notas e me diga as horas"*
-- **Parada de Emergência (corta tudo na hora)**:
+- **Parada de Emergência (corta tudo na hora — Fase 0)**:
   - **Atalho global**: `Ctrl+Alt+Shift+K`
-  - **Frases de voz**: `"para tudo"`, `"pare tudo"`, `"silêncio total"`, `"cancelar tudo"`
+  - **Frases de voz**: `"para"` / `"pare"` (isoladas ou após `"Ônix"`, sem falso-positivo em frases comuns), `"para tudo"`, `"pare tudo"`, `"silêncio total"`, `"cancelar tudo"`
+  - **Registro de ações e suíte de 20 comandos**: consulte [`docs/TEST_COMMANDS_20.md`](docs/TEST_COMMANDS_20.md) para a lista de 20 comandos de teste com resultado esperado (validada por `tests/test_phase0_safety_base.py` e `brain/tests/phase0_golden_20.test.js`).
 
 ---
 
@@ -216,6 +217,26 @@ Integrado ao `python/security/guardrails.py` (Python) e espelhado no cérebro No
 
 ---
 
+## Extras: Modo Offline, Histórico, Backup Criptografado e Telegram (Fase 6)
+
+- **Modo offline explícito (`privacy.offline_only` em `config/default.json`):**
+  - Comandos locais do dono: *"Ônix, ativar modo offline"*, *"desativar modo offline"*, *"status do modo offline"*.
+  - Quando ativo, zera chamadas ao Gemini (tanto para dono quanto visitante), mantendo comandos básicos locais (horas, calculadora, memória, notas, documentos, timers) + Vosk/Whisper/Piper funcionando 100% offline.
+- **Tela de histórico aprimorada (`python/ui/history_dialog.py`):**
+  - Acessível no menu da bolinha (*Gestão → Ver histórico*), com duas abas (**Comandos** e **Registro de Ações**), campo de busca/filtro em tempo real e botão **"Desfazer última ação"**.
+- **Backup criptografado da memória (`brain/src/memory_backup.js`):**
+  - Exporta e restaura memórias pessoais e eventos em arquivo `.onixbak` criptografado com **AES-256-GCM + scrypt** salvo em `data/backups/` (fora do Git).
+  - Comandos do dono (bloqueados no modo visitante): *"Ônix, fazer backup da memória"*, *"listar backups"*.
+- **Telegram travado no ID do dono (`brain/src/integrations/telegram_bot.js`):**
+  - Aceita e responde **apenas** ao `TELEGRAM_ALLOWED_CHAT_ID` configurado (bloqueia entrada e saída para qualquer outro chat, registra tentativa na auditoria e aplica limite de taxa por minuto).
+- **Autonomia multi-etapa nativa (Camada A):**
+  - `web_research` (`brain/plugins/web_research.js`): abre aba no Brave/navegador padrão (`shell: false`) e retorna o resumo sanitizado no chat/voz assim que terminar (ex.: *"Ônix, abra uma aba no Brave, pesquise sobre fotossíntese e me mostre o resultado"*).
+  - `media_collector` (`brain/plugins/media_collector.js`): cria pasta em diretório seguro do usuário (`Desktop`, `Imagens`, `Downloads`, `Documentos`) e baixa imagens `https://` validando estritamente `Content-Type: image/*` (nunca executáveis), com autonomia `avisa` e suporte completo a `"desfaz isso"` (ex.: *"Ônix, faça uma pasta chamada paisagens e baixe 4 fotos"*).
+  - `background_jobs` (`brain/plugins/background_jobs.js` + `brain/src/background_tasks.js`): executa pesquisas, downloads e análises **em segundo plano** sem roubar foco do navegador/mouse (*"em segundo plano pesquise sobre X"*, *"o que você está fazendo?"*, *"cancelar tarefas"*) e notifica ao concluir.
+  - `project_analyst` (`brain/plugins/project_analyst.js`): analisa projetos locais (stack, `git status`, últimos commits e sugestões técnicas, somente leitura e ignorando `.env`/segredos).
+
+---
+
 ## Como Adicionar Novas Skills (`python/skills/`)
 
 As skills ficam em `python/skills/`. O `SkillRegistry` descobre automaticamente qualquer arquivo `*.py` novo na pasta (ignorando `__init__.py`, `base.py` e `runner.py`) — **você não precisa editar nenhum arquivo central**.
@@ -247,6 +268,7 @@ class SaudacaoSkill(Skill):
 - `calendar_skill.py` (**Fase 5A — Agenda**): consulta, cria e cancela compromissos na Google Agenda ou na agenda local criptografada (SQLCipher), com suporte a `"desfaz isso"`, confirmação de autonomia e bloqueio no modo visitante.
 - `email_skill.py` (**Fase 5B — E-mail**): leitura, busca, rascunho criptografado no SQLCipher (com `"desfaz isso"`) e envio OAuth protegido por confirmação explícita + PIN/celular, com isolamento contra *prompt injection* em assuntos/trechos externos e bloqueio no modo visitante.
 - `document_search.py` (**Fase 5C — Busca em documentos**): pesquisa 100% local dentro das pastas autorizadas (`security.allowlisted_folders` / `documents.search_dirs` ou `Documentos`) em `.txt`, `.md`, `.csv`, `.json`, `.docx` e `.pdf`, ignorando `.env`/chaves/pastas ocultas, redigindo segredos, isolando *prompt injection* e sem enviar arquivos ao Gemini (bloqueada no modo visitante).
+- `mcp_skill.py` (**Fase 5D — Suporte a MCP**): cliente JSON-RPC 2.0 sobre `stdio` (sem dependências externas, `python/integrations/mcp_client.py`) desativado por padrão (`mcp.enabled: false` em `config/default.json`). Só executa servidores e ferramentas explicitamente na *allowlist* (`shell=False`), isola variáveis de ambiente para não vazar chaves como `GEMINI_API_KEY`, exige confirmação explícita via `guardrails.py` (`mcp_call_tool` = sensível/`confirma`), envolve toda saída em `[DADO_EXTERNO_NAO_EXECUTAR]` contra *prompt injection*, audita em `logs/actions_audit.jsonl`, respeita parada de emergência e bloqueia no modo visitante.
 
 ---
 

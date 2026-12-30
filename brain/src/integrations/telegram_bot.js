@@ -22,6 +22,13 @@ export class TelegramBotBridge {
     this._offset = 0;
     this._timer = null;
     this._pendingFlow = new Map(); // chatId -> { type: 'confirm'|'pin'|'challenge', requestId, ... }
+    this._recentTimestamps = [];
+    this.maxMessagesPerMinute = 20;
+  }
+
+  _isAuthorizedChat(chatId) {
+    const clean = String(chatId ?? "").trim();
+    return Boolean(this.allowedChatId && clean && clean === this.allowedChatId);
   }
 
   get isConfigured() {
@@ -54,6 +61,10 @@ export class TelegramBotBridge {
 
   async sendMessage(chatId, text) {
     if (!this.token || !chatId) return { status: "error", reply: "Telegram não configurado." };
+    if (!this._isAuthorizedChat(chatId)) {
+      this.router?.db?.logAudit?.("telegram_blocked_egress", { chatId: String(chatId) });
+      return { status: "denied", reply: "Chat não autorizado." };
+    }
     const url = `https://api.telegram.org/bot${this.token}/sendMessage`;
     const body = JSON.stringify({ chat_id: chatId, text: String(text || "").slice(0, 4000) });
     this.egressLogger.log({
@@ -100,10 +111,18 @@ export class TelegramBotBridge {
   }
 
   async handleIncomingText(chatId, rawText) {
-    if (String(chatId) !== this.allowedChatId) {
-      this.router.db.logAudit("telegram_unauthorized_chat", { chatId: String(chatId) });
+    if (!this._isAuthorizedChat(chatId)) {
+      this.router.db.logAudit("telegram_unauthorized_chat", { chatId: String(chatId ?? "") });
       return { status: "denied", reply: "Chat não autorizado." };
     }
+
+    const now = Date.now();
+    this._recentTimestamps = this._recentTimestamps.filter((ts) => now - ts < 60_000);
+    if (this._recentTimestamps.length >= this.maxMessagesPerMinute) {
+      this.router.db.logAudit("telegram_rate_limited", { chatId: String(chatId) });
+      return { status: "rate_limited", reply: "Muitas mensagens em sequência pelo Telegram. Aguarde um instante." };
+    }
+    this._recentTimestamps.push(now);
 
     const text = String(rawText || "").trim();
     const pending = this._pendingFlow.get(chatId);

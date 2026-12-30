@@ -63,7 +63,9 @@ export default {
   async execute(args, ctx) {
     const profile = ctx.config?.profile || {};
     const name = profile.assistant_name || ctx.config?.stt?.assistant_name || "Ônix";
-    const owner = profile.owner_name || "Loreny";
+    const owner = profile.owner_name || "Usuário";
+    const developer = profile.developer_name || "Loreny";
+    const computer = profile.computer_name || "";
     const ghUser = profile.github_user || "lopezwrl";
     const ghRepo = profile.github_repo || "https://github.com/lopezwrl/ONIX";
     const norm = (ctx.transcript || "").toLowerCase();
@@ -78,7 +80,7 @@ export default {
       return {
         status: "ok",
         reply:
-          `Olá! Eu sou o ${name}, criado pela ${owner}. Ela está me treinando e me desenvolvendo para eu ser o Jarvis dela, inspirado no Jarvis do Homem de Ferro. ` +
+          `Olá! Eu sou o ${name}, projeto open source criado por ${developer}, inspirado no Jarvis, atualmente rodando neste computador para ${owner}. ` +
           "Eu já consigo tocar e controlar músicas no YouTube Music, ajustar o brilho e o volume do computador, pesquisar e resumir assuntos na web, redigir e-mails, criar arquivos na área de trabalho e diagnosticar o sistema. " +
           "E aí, querem escutar alguma música? É só pedir!",
       };
@@ -141,16 +143,25 @@ export default {
       return { status: "ok", reply };
     }
 
-    if (norm.includes("desenvolvedor") || norm.includes("te desenvolveu") || norm.includes("seu dono") || norm.includes("trabalha")) {
+    if (norm.includes("desenvolvedor") || norm.includes("te desenvolveu")) {
+      const pcInfo = computer ? ` (${computer})` : "";
       return {
         status: "ok",
-        reply: `Você é minha desenvolvedora, ${owner}! Eu sou o ${name}, seu assistente pessoal inspirado no Jarvis, sempre pronto para ajudar, senhora.`,
+        reply: `Fui criado e desenvolvido por ${developer} no projeto open source ${ghUser}/ONIX. Neste computador${pcInfo}, estou atendendo ${owner}.`,
+      };
+    }
+
+    if (norm.includes("seu dono") || norm.includes("trabalha")) {
+      const pcInfo = computer ? ` (${computer})` : "";
+      return {
+        status: "ok",
+        reply: `Neste computador${pcInfo}, eu sou o assistente pessoal de ${owner} (desenvolvido por ${developer}, open source em ${ghUser}/ONIX).`,
       };
     }
 
     return {
       status: "ok",
-      reply: `Olá, ${owner}! Eu sou o ${name}, desenvolvido por você, minha desenvolvedora. Nosso GitHub é ${ghUser} barra ONIX.`,
+      reply: `Olá, ${owner}! Eu sou o ${name}, assistente open source desenvolvido por ${developer} (${ghUser}/ONIX).`,
     };
   },
 };

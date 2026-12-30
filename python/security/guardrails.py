@@ -104,11 +104,13 @@ SAFE_ACTIONS: frozenset[str] = frozenset(
         "drag_and_drop",
         "list_files",
         "read_file",
+        "mcp_list",
     }
 )
 
 SENSITIVE_ACTIONS: frozenset[str] = frozenset(
     {
+        "mcp_call_tool",
         "delete_file",
         "remove_file",
         "delete_folder",
@@ -641,6 +643,17 @@ class EmergencyStopController:
         "silencio total",
         "cancelar tudo",
     )
+    EMERGENCY_EXACT_COMMANDS: tuple[str, ...] = (
+        "para",
+        "pare",
+        "para agora",
+        "pare agora",
+    )
+    _EMERGENCY_WAKE_PREFIXES: tuple[str, ...] = (
+        "onix",
+        "computador",
+        "assistente",
+    )
 
     def __init__(self, audit_logger: AuditLogger | None = None) -> None:
         self.stop_event = threading.Event()
@@ -659,7 +672,18 @@ class EmergencyStopController:
         if not isinstance(text, str) or not text.strip():
             return False
         norm = _normalize_pt(text)
-        return any(phrase in norm for phrase in cls.EMERGENCY_PHRASES)
+        if any(phrase in norm for phrase in cls.EMERGENCY_PHRASES):
+            return True
+        clean = re.sub(r"[^a-z0-9\s]", " ", norm)
+        clean = " ".join(clean.split())
+        if clean in cls.EMERGENCY_EXACT_COMMANDS:
+            return True
+        for prefix in cls._EMERGENCY_WAKE_PREFIXES:
+            if clean.startswith(f"{prefix} "):
+                remainder = clean[len(prefix) + 1 :].strip()
+                if remainder in cls.EMERGENCY_EXACT_COMMANDS:
+                    return True
+        return False
 
     def register_callback(self, callback: Callable[[], None]) -> None:
         with self._lock:

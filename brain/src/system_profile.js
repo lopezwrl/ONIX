@@ -7,6 +7,39 @@ import { normalizeText } from "./security.js";
 
 const execFileAsync = promisify(execFile);
 
+export function detectLocalUserName() {
+  try {
+    const info = os.userInfo();
+    if (info?.username && String(info.username).trim()) {
+      return String(info.username).trim();
+    }
+  } catch {
+    // Fallback to env vars below
+  }
+  const envUser = process.env.USERNAME || process.env.USER || process.env.LOGNAME || "";
+  return String(envUser).trim() || "Usuário";
+}
+
+export function resolveProfileIdentity(config) {
+  if (!config || typeof config !== "object") return config;
+  config.profile = config.profile || {};
+  const rawOwner = String(config.profile.owner_name || "").trim();
+  if (!rawOwner || rawOwner.toLowerCase() === "auto") {
+    config.profile.owner_name = detectLocalUserName();
+  }
+  if (!String(config.profile.developer_name || "").trim()) {
+    config.profile.developer_name = "Loreny";
+  }
+  if (!String(config.profile.computer_name || "").trim()) {
+    try {
+      config.profile.computer_name = os.hostname();
+    } catch {
+      config.profile.computer_name = "";
+    }
+  }
+  return config;
+}
+
 const BROWSER_CANDIDATES = {
   brave: [
     "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
@@ -25,6 +58,10 @@ const BROWSER_CANDIDATES = {
   firefox: [
     "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
     "C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe",
+  ],
+  opera: [
+    path.join(os.homedir(), "AppData", "Local", "Programs", "Opera", "opera.exe"),
+    path.join(os.homedir(), "AppData", "Local", "Programs", "Opera GX", "opera.exe"),
   ],
 };
 
@@ -93,9 +130,147 @@ async function scanStoreApps() {
   return storeApps;
 }
 
+function scanLocalProjects(homeDir = os.homedir()) {
+  const candidates = [
+    path.join(homeDir, "Desktop"),
+    path.join(homeDir, "Documents"),
+    path.join(homeDir, "Documentos"),
+    path.join(homeDir, "Projects"),
+    path.join(homeDir, "projetos"),
+    path.join(homeDir, "dev"),
+    path.join(homeDir, "workspace"),
+  ];
+  const found = [];
+  const seen = new Set();
+
+  const isProjectDir = (dirPath) => {
+    try {
+      return (
+        fs.existsSync(path.join(dirPath, ".git")) ||
+        fs.existsSync(path.join(dirPath, "package.json")) ||
+        fs.existsSync(path.join(dirPath, "pyproject.toml"))
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const scanDir = (dir, depth) => {
+    if (depth > 2 || found.length >= 25 || !fs.existsSync(dir)) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (found.length >= 25) break;
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith(".") || ent.name === "node_modules" || ent.name === "__pycache__" || ent.name === "venv") {
+        continue;
+      }
+      const full = path.join(dir, ent.name);
+      if (isProjectDir(full)) {
+        const key = ent.name.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          found.push({ name: ent.name, path: full });
+        }
+      } else if (depth < 2) {
+        scanDir(full, depth + 1);
+      }
+    }
+  };
+
+  for (const root of candidates) {
+    scanDir(root, 0);
+  }
+  return found;
+}
+
+function scanUserFolders(homeDir = os.homedir()) {
+  const map = {};
+  for (const [label, rels] of Object.entries({
+    desktop: ["Desktop", "Área de Trabalho"],
+    documents: ["Documents", "Documentos"],
+    downloads: ["Downloads"],
+  })) {
+    for (const rel of rels) {
+      const full = path.join(homeDir, rel);
+      if (fs.existsSync(full)) {
+        map[label] = full;
+        break;
+      }
+    }
+  }
+  return map;
+}
+
+function detectDevTools(installedApps = {}) {
+  const tools = [];
+  const appKeys = Object.keys(installedApps);
+  if (appKeys.some((k) => k.includes("visual studio code") || k === "vscode")) tools.push("VS Code");
+  if (appKeys.some((k) => k.includes("docker"))) tools.push("Docker");
+  if (appKeys.some((k) => k.includes("git"))) tools.push("Git");
+  if (appKeys.some((k) => k.includes("postman"))) tools.push("Postman");
+  if (appKeys.some((k) => k.includes("figma"))) tools.push("Figma");
+  if (process.versions?.node) tools.push(`Node.js ${process.versions.node}`);
+  return [...new Set(tools)];
+}
+
 /**
- * Inspects the local Windows machine on startup to learn the user's
- * real default browser (e.g. Brave) and all installed Start Menu / Store apps.
+ * Saves non-sensitive environment discoveries into the encrypted SQLCipher memory
+ * (deduplicated via deterministic env:* keys; never reads secrets or .env files).
+ */
+export function syncEnvironmentToMemory(db, profile) {
+  if (!db || typeof db.upsertPersonalMemory !== "function" || !profile) return 0;
+  let saved = 0;
+
+  const user = profile.username || detectLocalUserName();
+  const host = profile.hostname || os.hostname();
+  const browser = profile.defaultBrowser || "não identificado";
+  const tz = profile.timezone || "";
+  const ram = profile.totalRamGb ? `${profile.totalRamGb} GB RAM` : "";
+  const cpu = profile.cpuModel ? `${profile.cpuModel} (${profile.cpuCores || "?"} núcleos)` : "";
+
+  db.upsertPersonalMemory({
+    category: "routine",
+    key: "env:machine",
+    content: `Neste computador (${host}), o usuário local é ${user}, rodando ${profile.os || process.platform}, navegador padrão ${browser}${ram ? `, ${ram}` : ""}${cpu ? `, CPU ${cpu}` : ""}${tz ? `, fuso ${tz}` : ""}.`,
+    tags: ["ambiente", "computador", "usuario", "sistema", String(user).toLowerCase(), String(host).toLowerCase()],
+    source: "auto_scan",
+  });
+  saved += 1;
+
+  if (Array.isArray(profile.localProjects) && profile.localProjects.length > 0) {
+    const names = profile.localProjects.slice(0, 12).map((p) => p.name);
+    db.upsertPersonalMemory({
+      category: "project",
+      key: "env:projects",
+      content: `Projetos locais encontrados neste computador (${host}): ${names.join(", ")}.`,
+      tags: ["projetos", "repositorios", "ambiente", ...names.map((n) => n.toLowerCase())],
+      source: "auto_scan",
+    });
+    saved += 1;
+  }
+
+  if (Array.isArray(profile.devTools) && profile.devTools.length > 0) {
+    db.upsertPersonalMemory({
+      category: "preference",
+      key: "env:devtools",
+      content: `Ferramentas de trabalho detectadas neste computador: ${profile.devTools.join(", ")}.`,
+      tags: ["ferramentas", "ambiente", "desenvolvimento"],
+      source: "auto_scan",
+    });
+    saved += 1;
+  }
+
+  return saved;
+}
+
+/**
+ * Inspects the local machine on startup/install to learn the user's
+ * account, hardware, default browser, installed apps, folders, and local projects.
  */
 export async function detectSystemProfile() {
   const installedBrowsers = {};
@@ -142,9 +317,10 @@ export async function detectSystemProfile() {
   else if (low.includes("chrome")) defaultBrowser = "chrome";
   else if (low.includes("msedge")) defaultBrowser = "edge";
   else if (low.includes("firefox")) defaultBrowser = "firefox";
+  else if (low.includes("opera")) defaultBrowser = "opera";
 
-  if (!defaultBrowser && installedBrowsers.brave) {
-    defaultBrowser = "brave";
+  if (!defaultBrowser) {
+    defaultBrowser = Object.keys(installedBrowsers)[0] || null;
   }
 
   const installedApps = { ...storeApps, ...shortcuts };
@@ -159,13 +335,42 @@ export async function detectSystemProfile() {
     }
   }
 
+  const cpus = os.cpus() || [];
+  const timezone = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      return "";
+    }
+  })();
+  const locale = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().locale || "";
+    } catch {
+      return "";
+    }
+  })();
+  const userFolders = scanUserFolders();
+  const localProjects = scanLocalProjects();
+  const devTools = detectDevTools(installedApps);
+
   return {
     os: process.platform,
+    osRelease: os.release(),
+    arch: os.arch(),
+    username: detectLocalUserName(),
     hostname: os.hostname(),
+    timezone,
+    locale,
+    cpuModel: cpus[0]?.model ? String(cpus[0].model).trim() : "",
+    cpuCores: cpus.length,
     totalRamGb: Number((os.totalmem() / 1073741824).toFixed(2)),
     defaultBrowser,
     defaultBrowserPath: defaultBrowser ? installedBrowsers[defaultBrowser] || null : null,
     installedBrowsers,
     installedApps,
+    userFolders,
+    localProjects,
+    devTools,
   };
 }
